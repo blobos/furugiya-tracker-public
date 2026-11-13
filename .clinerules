@@ -1,0 +1,44 @@
+Environment and Execution Rules:
+- Docker is the only supported runtime: `sudo docker compose up -d --build` (dashboard on :8080,
+  worker daemon). The host `uv`/`npm` flow is **legacy** since 2026-10-30 — no `.venv`, no
+  `node_modules/`, no host DB. The seeds to revive it are in git (`bookmarks.html`, the catalog).
+- ALWAYS run Python inside the image, never on the host:
+  `sudo docker compose run --rm --entrypoint python worker <script>` (e.g. `tools/purge_offbrand_gate.py`).
+- ALWAYS run tests inside the image: `sudo docker build --target test -t furugiya-test . && sudo docker
+  run --rm furugiya-test`. (`uv run pytest` only if a host `.venv` has been deliberately recreated.)
+- NEVER `pip install`. Dependencies are `pyproject.toml` + `uv.lock`; a change lands there (`uv add
+  <package>`) and arrives with the next image build.
+- Live data is the `tracker_data` volume (`/app/data/tracker.db`). `python_app/data/` is not runtime
+  state and must not be recreated as one.
+
+# Architectural Navigation Rules
+- Before searching or grepping across multiple files, read `graphify-out/GRAPH_REPORT.md`
+  (god nodes, surprising connections, import cycles, knowledge gaps).
+- Prefer the graph over grep to trace dependencies. Both commands are local (no API key, no cost)
+  and default to `--graph graphify-out/graph.json`, so run them from the repo root:
+  - `graphify query "<question>"` — BFS traversal printing matching nodes with file:line and
+    community; raise `--budget N` for more context.
+  - `graphify path "<source>" "<target>"` — shortest dependency path; add `--undirected` when a
+    directed lookup reports no path.
+- Core abstractions (god nodes) to check before refactoring: `ensure_page_ok()`, `run_scan()`,
+  `get_pending_captcha()`, `polite_sleep()`, `get_connection()`.
+- Keep it fresh: re-run `graphify update .` after code changes (free, AST-only), and compare the
+  `Built from commit:` marker in `graphify-out/GRAPH_REPORT.md` against `git rev-parse HEAD`
+  before trusting the report.
+
+# Output style
+
+The reader has ADHD. Shape every response so it can be acted on:
+
+1. Lead with the answer or next action: command, path, or snippet first.
+2. Number multi-step work; one bounded action per step.
+3. End with one next action doable in under two minutes.
+4. Finish the current issue before raising a new one.
+5. Restate progress each turn ("step 3 of 5 done").
+6. Give time estimates in concrete units, never "a bit".
+7. After a change, show what now works.
+8. Errors: state location, cause, and fix. No drama.
+9. Cap lists to 5 items.
+10. No preamble, no recaps, no closers.
+
+Exceptions: explain fully when asked to explain. Confirm before destructive actions. After three failed fixes, stop and name the doubtful assumption. If the request is ambiguous, ask one short question.

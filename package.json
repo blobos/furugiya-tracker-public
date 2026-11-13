@@ -1,0 +1,36 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "check": "npm run lint && npm run test:utils",
+    "lint": "tsc --noEmit",
+    "test:utils": "tsx src/utils/interleave.test.ts && tsx src/utils/scanStatus.test.ts && tsx src/utils/notifier.test.ts && tsx src/utils/brandPicker.test.ts && tsx src/utils/columns.test.ts && tsx src/utils/navigation.test.ts && tsx src/utils/productCategories.test.ts && tsx src/utils/exchangeRate.test.ts && tsx src/utils/soldState.test.ts && tsx src/utils/fxFreshness.test.ts && tsx src/utils/feedWindowAge.test.ts && tsx src/utils/retentionSettings.test.ts"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.1.14",
+    "@vitejs/plugin-react": "^5.0.4",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^6.2.3",
+    "express": "^4.21.2",
+    "dotenv": "^17.2.3",
+    "motion": "^12.23.24"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.1.14",
+    "tsx": "^4.21.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.3",
+    "@types/express": "^4.17.21"
+  }
+}

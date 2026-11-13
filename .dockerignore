@@ -1,0 +1,36 @@
+# Build context is the repo root (the Dockerfile needs pyproject.toml + uv.lock), so
+# everything below is root-relative.
+
+# --- never in the image: runtime state and secrets ---
+# The DB, the persistent Playwright profile, captcha bridge state and triage dumps all
+# live in the `tracker_data` volume at /app/data, created by the entrypoint.
+python_app/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+*.ovpn
+
+# --- never in the image: local tooling / build output ---
+.git
+.gitignore
+node_modules
+dist
+graphify-out
+docs
+.venv
+venv
+.pytest_cache
+__pycache__
+**/__pycache__
+*.pyc
+*.log
+README.md
+TASKS.md
+PLAN.md
+RUNNING.md
+MEASURE.txt
+NOTES_tmp.txt
+jp-157.protonvpn.udp.ovpn
