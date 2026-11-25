@@ -1,0 +1,123 @@
+# Two containers, one image, one volume.
+#
+#   cp .env.example .env          # optional: notifications / proxy / scan overrides
+#   docker compose up -d --build
+#
+# `fashion-dashboard` serves the REST API + legacy UI on :8080; `fashion-worker` runs the
+# once-daily scheduled scan (`worker.py --daemon`). They share the `tracker_data` volume
+# because the API reads the DB the worker writes, and because the persistent Playwright
+# profile (cookies that make Akamai/Cloudflare see a returning visitor) has to survive a
+# container replacement.
+#
+# Docker on this box is reachable without sudo (the user is in the `docker` group); the
+# `sudo docker …` lines in older docs still work.
+name: furugiya
+
+# Shared by both services: identical settings, since the worker does the notifying and the
+# API reports its own policy. Empty value = that channel/platform knob is off.
+x-app-env: &app-env
+  DISCORD_WEBHOOK_URL: "${DISCORD_WEBHOOK_URL:-}"
+  NTFY_TOPIC: "${NTFY_TOPIC:-}"
+  TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+  TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+  DISABLED_PLATFORMS: "${DISABLED_PLATFORMS:-2ndstreet,ragtag}"
+  MERCARI_FETCH_DETAILS: "${MERCARI_FETCH_DETAILS:-1}"
+  MERCARI_DETAIL_LIMIT: "${MERCARI_DETAIL_LIMIT:-5}"
+  MAX_PAGES_PER_TARGET: "${MAX_PAGES_PER_TARGET:-5}"
+  # Rakuten/Mercari walk deeper than MAX_PAGES_PER_TARGET by default (TASKS.md §T13.2).
+  MAX_PAGES_RAKUTEN: "${MAX_PAGES_RAKUTEN:-20}"
+  MAX_PAGES_MERCARI: "${MAX_PAGES_MERCARI:-10}"
+  PADDING_TAIL_RATIO: "${PADDING_TAIL_RATIO:-0.2}"
+  PADDING_TAIL_MIN_PAGES: "${PADDING_TAIL_MIN_PAGES:-2}"
+  MAX_KEPT_PER_TARGET: "${MAX_KEPT_PER_TARGET:-0}"
+  # Per-platform time slice per sweep (TASKS.md §T30), 0 = unlimited.
+  MAX_SECONDS_PER_PLATFORM: "${MAX_SECONDS_PER_PLATFORM:-1800}"
+  FULL_RESWEEP: "${FULL_RESWEEP:-0}"
+  # Daemon cadence (TASKS.md §T78): the cheap sweep every N hours, a full resweep every M
+  # days, and an optional preferred local hour for each (empty = run as due). All four are
+  # overridable live from Options → Scan schedule, which stores them in `app_settings`.
+  SCAN_INTERVAL_HOURS: "${SCAN_INTERVAL_HOURS:-6}"
+  FULL_RESWEEP_EVERY_DAYS: "${FULL_RESWEEP_EVERY_DAYS:-7}"
+  INCREMENTAL_PREFERRED_HOUR: "${INCREMENTAL_PREFERRED_HOUR:-}"
+  FULL_PREFERRED_HOUR: "${FULL_PREFERRED_HOUR:-}"
+  LISTING_RETENTION_DAYS: "${LISTING_RETENTION_DAYS:-180}"
+  SCAN_RUN_RETENTION_DAYS: "${SCAN_RUN_RETENTION_DAYS:-90}"
+  TRIAGE_RETENTION_DAYS: "${TRIAGE_RETENTION_DAYS:-14}"
+  # Notifier dispatch log (§T18): the row is also the dedupe key, so this window must
+  # outlast a re-scan of the same stock. 0 keeps every record (dedupe never re-arms).
+  NOTIFIER_LOG_RETENTION_DAYS: "${NOTIFIER_LOG_RETENTION_DAYS:-90}"
+  # Notification delivery (§T36): Discord allows 10 embeds per webhook POST and rate-limits
+  # per request, so batching is what stops a sweep's burst from losing notifications to
+  # 429. Attempts are 3 (first try + 2 retries); only 429/5xx are retried.
+  NOTIFIER_EMBEDS_PER_POST: "${NOTIFIER_EMBEDS_PER_POST:-10}"
+  NOTIFIER_MAX_ATTEMPTS: "${NOTIFIER_MAX_ATTEMPTS:-3}"
+  NOTIFIER_MAX_RETRY_WAIT_SEC: "${NOTIFIER_MAX_RETRY_WAIT_SEC:-60}"
+  RETENTION_VACUUM: "${RETENTION_VACUUM:-1}"
+  PROXY_URL: "${PROXY_URL:-}"
+  ALLOW_INTERACTIVE_CAPTCHA: "${ALLOW_INTERACTIVE_CAPTCHA:-false}"
+  CAPTCHA_WAIT_TIMEOUT_SEC: "${CAPTCHA_WAIT_TIMEOUT_SEC:-600}"
+  # Display stack (TASKS.md §T27). Both services run it, because they share one entrypoint
+  # and `resolve_scan_mode()` should stay honest for a `--headed` terminal scan; only the
+  # dashboard publishes the noVNC port. Xvfb is started unconditionally and the CAPTCHA
+  # *policy* (runtime toggle) decides whether a headed browser is ever launched.
+  CAPTCHA_DISPLAY: "${CAPTCHA_DISPLAY:-:99}"
+  VNC_STATE_DIR: "/tmp/vnc"
+  NOVNC_BIND: "0.0.0.0"
+  START_WM: "0"
+
+x-app: &app
+  build:
+    # Context is the repo root: the Dockerfile needs pyproject.toml + uv.lock (and the
+    # React sources for its Node stage), which sit above python_app/.
+    context: .
+    dockerfile: Dockerfile
+    # Empty by default -> the built UI calls the API relative to its own origin. Set
+    # VITE_API_BASE in .env only when the dashboard is hosted away from this container.
+    args:
+      VITE_API_BASE: "${VITE_API_BASE:-}"
+  image: furugiya-tracker:local
+  # Reap Chromium's zombie children -- without an init process the worker accumulates them.
+  init: true
+  # Chromium crashes on the default 64 MB /dev/shm.
+  shm_size: "1gb"
+  restart: unless-stopped
+  environment:
+    <<: *app-env
+  volumes:
+    - tracker_data:/app/data
+
+services:
+  dashboard:
+    <<: *app
+    container_name: fashion-dashboard
+    ports:
+      - "8080:8080"
+      # noVNC for the in-UI CAPTCHA solve surface (§T27). Loopback-scoped on purpose:
+      # x11vnc runs -nopw and noVNC grants full control of the browser, so the session is
+      # reached through a port forward, never exposed on the network. The worker runs the
+      # same stack but publishes nothing -- a CAPTCHA raised by the 09:00 daemon is still
+      # unsolvable from the UI (a 6081 publish would be the follow-up if it ever matters).
+      - "127.0.0.1:6080:6080"
+    healthcheck:
+      # Pure-python probe so the image needs no curl.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/stats', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+
+  worker:
+    <<: *app
+    container_name: fashion-worker
+    command: ["python", "worker.py", "--daemon"]
+    # Waiting on the dashboard's health does two things: the DB is seeded before the worker
+    # opens it (the seed is a first-boot step in entrypoint.sh, not a build step), and the
+    # worker's notification env is already validated by a running API.
+    depends_on:
+      dashboard:
+        condition: service_healthy
+
+volumes:
+  # Holds tracker.db (+ -wal/-shm), browser_profile/, captcha_state/ and triage/.
+  # `docker compose down` keeps it; `docker compose down -v` deletes all of the above.
+  tracker_data:

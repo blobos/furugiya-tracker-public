@@ -1,0 +1,38 @@
+# .mailmap — canonical identities for this repository's history (TASKS.md §T59)
+#
+# `git log` / `git shortlog` fold the pairs below into one author per entry, so a
+# reader of the private history sees one stable identity per contributor. It
+# rewrites *display* only: no commit is touched, and `git log --format=%ae`
+# still answers with the raw address — which is exactly what the public-mirror
+# gate reads, so a `.mailmap` can never make a commit publishable on its own.
+#
+# The measured history has three identities:
+#
+#   170  the author, on every hand-made commit (the address is in git log)
+#    11  night-run <night@local>           the overnight run scripts
+#     8  t <t@localhost>                   this card's work-in-progress commits
+#
+# Tested with `git check-mailmap` (both forms parse):
+#
+#   git check-mailmap 'night-run <night@local>'
+#
+# THE POINT OF THIS FILE BEING SHORT
+# The tempting entry is a line mapping the personal address to a neutral one.
+# It would *look* like a fix and change nothing that matters: `%ae` — the field
+# the public-mirror gate rejects — would answer the same. Writing it here would
+# be the reassurance this card exists to refuse. The mirror's answer is a new
+# orphan history with one commit, authored by `PUBLIC_EMAIL` — the owner's
+# GitHub noreply address, `7018624+blobos@users.noreply.github.com`, set by
+# `scripts/sync-showcase.sh` and asserted there — not a mailmap over the old one.
+#
+# Add an entry only when one contributor genuinely appears under two addresses:
+#
+#   Canonical Name <canonical@example.invalid>  Other Name <other@example.invalid>
+#
+# The nightly automation's identity, written out so the convention is visible:
+#
+# night-run <night@local>  <night@local>
+
+# Verify what git will display:
+#
+#   git log --format='%an <%ae>' | sort | uniq -c

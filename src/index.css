@@ -1,0 +1,9 @@
+@import "tailwindcss";
+
+/* Thin text stroke for legibility of text rendered directly on listing photos.
+   This replaces image-covering gradient overlays so the photo stays fully
+   visible while caption text remains readable. */
+.text-stroke-thin {
+  -webkit-text-stroke: 2.5px rgba(0, 0, 0, 0.7);
+  paint-order: stroke fill;
+}
