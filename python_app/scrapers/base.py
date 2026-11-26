@@ -427,59 +427,39 @@ _PARENTHETICAL = re.compile(r"[\(（][^\)）]*[\)）]")
 MIN_ALIAS_LENGTH = 2
 SHORT_ALIAS_LENGTH = 3
 
-# A Latin alias is rejected when it hides inside a known NON-BRAND word (TASKS.md
-# section T47). The collapsed haystack above is what makes a spaced spelling
-# work, and it is also what let a short alias leak: spaces are stripped, so a
-# two-word product phrase becomes one run of letters and the alias matched inside
-# it. The same collapse turned a separator-less product name into a match.
+# >>> T90 PRIVATE BRAND DATA -- BEGIN (the one region the published mirror does not get)
+# ===========================================================================
+# This is the public copy of the region. In the private tree it is the measured
+# deny-list of OTHER labels' product words; here it is EMPTY, and every word that was
+# in it lives only in the private file.
 #
-# The obvious fix -- require the alias to cover whole words -- is WRONG here and
-# was measured to be wrong before it was reverted: the same glued shape is how
-# real inventory is spelled. "DEVOAHooded jacket", "MASUBOYS BAGGY JEANS",
-# "ANCELLMDENIM WIDE SLACKS", "UJOHSTUDIOUS", "JULIUSBerg Hoodie",
-# "YohjiYamamotoPOUR HOMME" are all one letter-run containing the brand, and a
-# whole-word rule dropped 974 stored rows, most of them genuine.
+# `FALSE_FRIEND_WORDS` may NOT be deleted, in either copy: it is a lexical deny-list
+# of other labels' product words, unknowable at character level (a brand glued to
+# its own line name is the same string shape), and `tools/purge_rakuten_padding.py`
+# imports it.
 #
-# So the rejection is a curated list of FALSE FRIENDS instead: words that begin
-# at the alias' last letter and are provably not the brand. Every entry below
-# was measured against the live rows first -- each one occurs in titles filed
-# under a curated row and each one is another brand's product name:
-#
-#   DOUBLE TAKE      Alo Yoga / ALO+JIN          122 rows
-#   DOUBLE TAILORED  Comme des Garçons, ROTOL     54
-#   DOUBLE THICK     CAMBER, Champion             25
-#   Double Tuck      ROTOL, louren                22
-#   DOUBLE TROUBLE   Stevie Ray Vaughan           10
-#   DoubleTipped     KingSize                      7
-#   DOUBLE TWIST     WORKERS, pt01                 7
-#   DOUBLETRACK      Chrome                        3
-#   DOUBLETREE       Doubletree shoes              3
-#   DOUBLE TIGER     DELUXEWARE, Fifth Sun         2
-#   DOUBLE TRENCH    Burberrys Prorosum            2
-#   DOUBLE TAILORING DESCENTE ALLTERAIN            2
-#   Double Tech      CLEL                          1
-#   Double Thunderbolt Neil Barrett                1
-#
-# Every entry above was measured to occur in a stored row AND to be another
-# brand's product name, so this list is exactly the observed leak class and
-# nothing else. It is deliberately short: a word that was never measured is not
-# on it, because each entry is a place where a real title could be lost.
-# ("NEEDLE HAT" filed under a short-alias row also drops, via "needleh at" ->
-# "hat", but no "hat" entry is kept for it -- one junk row does not justify a
-# word that would also reject a genuine "<BRAND> HAT" title.)
-#
-# An unknown junk word still passes: that is the accepted cost of a deny-list,
-# and the remedy for a new one is one line here (or an `aliases` entry in the
-# catalog), not a looser rule that eats real inventory.
-FALSE_FRIEND_WORDS = frozenset({
-    "take", "tuck", "tailored", "tailoring", "thick", "thickness", "tipped",
-    "tree", "track", "twist", "twisted", "trouble", "tech", "tiger", "trench",
-    "thunderbolt",
-})
+# An EMPTY deny-list is a safe no-op, in the code and not merely by luck:
+# `_latin_alias_hits_false_friend()` returns "not a false friend" before its loop
+# when the set is empty, so no occurrence is ever rejected. Nothing else in the
+# module indexes or dereferences the set, so this copy imports, parses and runs.
+FALSE_FRIEND_WORDS = frozenset()
+# <<< T90 PRIVATE BRAND DATA -- END
 
 _LATIN_WORD = re.compile(r"[a-z]+")
 # The run of letters immediately after a match, for the false-friend check.
 _LATIN_TAIL = re.compile(r"[a-z]+")
+
+# >>> T90 SHARED ALIAS SET -- BEGIN (identical in both trees, by decision)
+# `UNSPACED_ALIASES` is NOT brand data and is NOT emptied in the public copy. It names
+# the one alias that must be written as one unbroken run (§T69), and emptying it would
+# make the public copy accept `Double T-Shirt Black` -- a verdict change, which §T90
+# forbids. The user's decision (2026-11-24): the public copy keeps it.
+# `tests/test_private_brand_block.py` asserts this region is byte-identical in both.
+UNSPACED_ALIASES = frozenset({"mihara"})
+# <<< T90 SHARED ALIAS SET -- END
+# One marker per run of stripped separators, in the separator view. U+00B7 sits
+# outside every kept character class, so it can never be part of a brand name.
+_SEPARATOR_MARK = "\u00b7"
 
 
 def normalize_match_text(text: str) -> str:
@@ -487,6 +467,24 @@ def normalize_match_text(text: str) -> str:
     if not text:
         return ""
     return _NON_MATCH_CHARS.sub("", unicodedata.normalize("NFKC", text).lower())
+
+
+def normalize_separator_text(text: str) -> str:
+    """`normalize_match_text()` that remembers where the separators were (§T69).
+
+    Every run of characters the collapsed form drops becomes one
+    `_SEPARATOR_MARK`:
+
+        "DOUBLE T シャツ"      -> "double·tシャツ"    (the space is visible)
+        "Double  T ジャケット" -> "double·tジャケット" (a whole run is ONE marker)
+        "DEVOAHooded"          -> "devoahooded"       (no separator, no marker)
+
+    Used only by the `UNSPACED_ALIASES` rule; the rest of the matcher keeps using
+    the ordinary collapsed form, so no existing verdict can change.
+    """
+    if not text:
+        return ""
+    return _NON_MATCH_CHARS.sub(_SEPARATOR_MARK, unicodedata.normalize("NFKC", text).lower())
 
 
 def _title_tokens(text: str) -> List[str]:
@@ -525,7 +523,7 @@ def _latin_alias_hits_false_friend(alias: str, haystack: str) -> bool:
     row: the deny-list only removes what was measured.
 
     Returning "every occurrence is a false friend" is what makes a title like
-    "ブランドX brandx × DOUBLE TAKE" still match: one clean occurrence is
+    "ブランドX brandx × ALO YOGA BRANDX" still match: one clean occurrence is
     enough to keep it.
     """
     if not alias or not haystack:
@@ -537,8 +535,14 @@ def _latin_alias_hits_false_friend(alias: str, haystack: str) -> bool:
         tail = _LATIN_TAIL.match(haystack, start + len(alias))
         if tail:
             # The alias' last letter + the run that follows it is the word the
-            # alias is hiding inside ("t" + "ake" = "take").
+            # alias is hiding inside (a two-letter alias' last letter plus the rest).
             following = alias[-1] + tail.group(0)
+            if not FALSE_FRIEND_WORDS:
+                # §T90: the public copy ships the deny-list empty. Nothing is a false
+                # friend, so every occurrence names the brand -- said in the code so an
+                # empty set can never mean "reject" (with no loops left, the `for/else`
+                # below would otherwise fall through to the bottom and return `seen`).
+                return False
             for size in range(2, len(following) + 1):
                 if following[:size] in FALSE_FRIEND_WORDS:
                     break
@@ -571,13 +575,45 @@ def _is_latin_alias(normalised: str) -> bool:
     return bool(normalised) and all("a" <= ch <= "z" for ch in normalised)
 
 
-def _alias_matches(normalised: str, haystack: str, tokens: Sequence[str]) -> bool:
-    """The one place the brand-name rule lives (T13.3 + T47).
+def _has_unbroken_alias(alias: str, separator_haystack: str) -> bool:
+    """True when `alias` appears in the title as one unbroken run (§T69).
+
+    `separator_haystack` is `normalize_separator_text(title)`. An occurrence is
+    unbroken when no `_SEPARATOR_MARK` falls inside it:
+
+        "mihara ジャケット"       -> "mihara·ジャケット"   -> unbroken
+        "【中古】miharaコート"     -> "中古·miharaコート"   -> unbroken (glued to CJK)
+        "asics×mihara"            -> "asics·mihara"       -> unbroken (separator outside)
+        "MIHARA T シャツ"          -> "mihara·t·シャツ"     -> STITCHED
+        "mihara t"                -> "mihara·t"           -> STITCHED
+        "mihara-t シャツ"          -> "mihara·t·シャツ"     -> STITCHED
+
+    A marker only exists where the title had a separator, so this can never
+    reject a brand glued to its own line name: `DEVO`+`AHooded` is one run.
+    """
+    if not alias or not separator_haystack:
+        return False
+    start = separator_haystack.find(alias)
+    while start != -1:
+        if _SEPARATOR_MARK not in separator_haystack[start : start + len(alias)]:
+            return True
+        start = separator_haystack.find(alias, start + 1)
+    return False
+
+
+def _alias_matches(
+    normalised: str,
+    haystack: str,
+    tokens: Sequence[str],
+    separator_haystack: str = "",
+) -> bool:
+    """The one place the brand-name rule lives (T13.3 + T47 + T69).
 
     `haystack` and `tokens` are the two prepared views of one title: the
     collapsed form the gate started with, and its whole normalised tokens (for
-    aliases shorter than SHORT_ALIAS_LENGTH). Keeping the decision here is what
-    makes `matches_brand_aliases()` and `resolve_card_brand()` unable to
+    aliases shorter than SHORT_ALIAS_LENGTH). `separator_haystack` is the third
+    view, used only by the `UNSPACED_ALIASES` rule. Keeping the decision here is
+    what makes `matches_brand_aliases()` and `resolve_card_brand()` unable to
     disagree.
     """
     if not normalised:
@@ -586,6 +622,13 @@ def _alias_matches(normalised: str, haystack: str, tokens: Sequence[str]) -> boo
         if normalised not in haystack:
             return False
         if _is_latin_alias(normalised):
+            # §T69: a handful of aliases must be written as one word. The check is
+            # an allow-list, so every other alias takes exactly the path it took
+            # before this card -- that is what keeps §T47's verdicts unchanged.
+            if normalised in UNSPACED_ALIASES and not _has_unbroken_alias(
+                normalised, separator_haystack
+            ):
+                return False
             return not _latin_alias_hits_false_friend(normalised, haystack)
         return True
     return normalised in tokens
@@ -661,9 +704,10 @@ def matches_brand_aliases(title: str, aliases: Sequence[str]) -> bool:
     if not haystack:
         return False
     tokens = _title_tokens(title)
+    separator_haystack = normalize_separator_text(title)
     for alias in aliases:
         normalised = normalize_match_text(alias) or alias
-        if _alias_matches(normalised, haystack, tokens):
+        if _alias_matches(normalised, haystack, tokens, separator_haystack):
             return True
     return False
 
@@ -746,9 +790,10 @@ def resolve_card_brand(
         # The same helper decides, so this loop can only agree with the gate.
         haystack = normalize_match_text(title)
         tokens = _title_tokens(title)
+        separator_haystack = normalize_separator_text(title)
         for alias in wanted:
             normalised = normalize_match_text(alias) or alias
-            if _alias_matches(normalised, haystack, tokens):
+            if _alias_matches(normalised, haystack, tokens, separator_haystack):
                 return alias
         return wanted[0]
     return ""

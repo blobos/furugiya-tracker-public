@@ -15,7 +15,7 @@
  *
  * The three defects behind it, all measured:
  *
- * 1. a free-text field accepts `Lable A`, `label a ` or `TAKK` and the rule then matches nothing —
+ * 1. a free-text field accepts `Bellwethr`, `bellwether ` or `BELLWETHER` and the rule then matches nothing —
  *    no error, no warning, just silence (acceptance a);
  * 2. the catalogue is the only honest source of spellings, and it holds ~90 brands, so the
  *    control needs a search box or nobody will scroll it (acceptance a);
@@ -54,15 +54,15 @@ const equal = (label: string, actual: unknown, expected: unknown) => {
  * under too).
  */
 const CATALOGUE = [
-  { id: 4, name: 'mybrand', japanese_name: 'マイブランド', is_active: 1 },
-  { id: 9, name: 'Label A', japanese_name: 'ラベルエー', is_active: 1 },
-  { id: 12, name: 'Label B', japanese_name: 'ラベルビー', is_active: 1 },
-  { id: 15, name: 'Label C', japanese_name: null, is_active: 1 },
-  { id: 21, name: 'Example House', japanese_name: 'サンプルハウス', is_active: 1 },
-  { id: 30, name: 'Label D', japanese_name: 'ラベルディー', is_active: 0 },
+  { id: 4, name: 'anchorline', japanese_name: 'アンカーライン', is_active: 1 },
+  { id: 9, name: 'Bellwether', japanese_name: 'ベルウェザー', is_active: 1 },
+  { id: 12, name: 'Coralfield', japanese_name: 'コーラルフィールド', is_active: 1 },
+  { id: 15, name: 'Draftwood', japanese_name: null, is_active: 1 },
+  { id: 21, name: 'Yohji Yamamoto', japanese_name: 'ヨウジヤマモト', is_active: 1 },
+  { id: 30, name: 'Eastfield', japanese_name: 'イーストフィールド', is_active: 0 },
   { id: 33, name: '', japanese_name: 'empty row', is_active: 1 },
   { id: 34, name: null, is_active: 1 },
-  { id: 35, name: 'Mybrand', japanese_name: 'カブリ', is_active: 1 },
+  { id: 35, name: 'Anchorline', japanese_name: 'アンカーライン', is_active: 1 },
 ];
 
 const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
@@ -75,7 +75,7 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
   equal(
     'every named catalogue row becomes one option, sorted case-insensitively',
     OPTIONS.map((option) => option.value),
-    ['Example House', 'Label A', 'Label B', 'Label C', 'Label D', 'mybrand']
+    ['anchorline', 'Bellwether', 'Coralfield', 'Draftwood', 'Eastfield', 'Yohji Yamamoto']
   );
   equal(
     'a nameless row is not an option (never a blank checkbox)',
@@ -84,23 +84,23 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
   );
   equal(
     'the catalogue spelling is kept verbatim, not normalised',
-    OPTIONS.find((option) => option.value.toLowerCase() === 'label a')?.value,
-    'Label A'
+    OPTIONS.find((option) => option.value.toLowerCase() === 'bellwether')?.value,
+    'Bellwether'
   );
   equal(
     'a case-variant row is the same brand, not a second checkbox',
-    OPTIONS.filter((option) => option.folded === 'mybrand').length,
+    OPTIONS.filter((option) => option.folded === 'anchorline').length,
     1
   );
   equal(
     'an inactive brand is still offered (hiding it would make a selection vanish)',
-    OPTIONS.some((option) => option.value === 'Label D'),
+    OPTIONS.some((option) => option.value === 'Eastfield'),
     true
   );
   equal(
     'the Japanese spelling is carried for the label',
-    OPTIONS.find((option) => option.value === 'Label A')?.japanese,
-    'ラベルエー'
+    OPTIONS.find((option) => option.value === 'Bellwether')?.japanese,
+    'ベルウェザー'
   );
   equal('a missing answer is no options, not a crash', brandOptionsFromCatalogue(null), []);
   equal('an empty catalogue is no options', brandOptionsFromCatalogue([]), []);
@@ -114,18 +114,18 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
   equal('a blank query shows every brand', filterBrandOptions(OPTIONS, '').length, OPTIONS.length);
   equal(
     'a Latin query narrows case-insensitively',
-    filterBrandOptions(OPTIONS, 'LABEL A').map((option) => option.value),
-    ['Label A']
+    filterBrandOptions(OPTIONS, 'BELL').map((option) => option.value),
+    ['Bellwether']
   );
   equal(
     'a partial match is enough (you are not meant to remember the full spelling)',
-    filterBrandOptions(OPTIONS, 'exam').map((option) => option.value),
-    ['Example House']
+    filterBrandOptions(OPTIONS, 'yam').map((option) => option.value),
+    ['Yohji Yamamoto']
   );
   equal(
     'the Japanese spelling finds the brand too',
-    filterBrandOptions(OPTIONS, 'ラベルエー').map((option) => option.value),
-    ['Label A']
+    filterBrandOptions(OPTIONS, 'ベルウェザー').map((option) => option.value),
+    ['Bellwether']
   );
   equal(
     'a query that matches nothing is empty, not everything',
@@ -134,8 +134,8 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
   );
   equal(
     'surrounding whitespace in the query is not significant',
-    filterBrandOptions(OPTIONS, '  label b ').map((option) => option.value),
-    ['Label B']
+    filterBrandOptions(OPTIONS, '  coralfield ').map((option) => option.value),
+    ['Coralfield']
   );
 }
 
@@ -144,45 +144,45 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
  * -------------------------------------------------------------------------*/
 
 {
-  equal('the first tick stores the catalogue spelling', setBrandSelected([], 'Label A', true), ['Label A']);
+  equal('the first tick stores the catalogue spelling', setBrandSelected([], 'Bellwether', true), ['Bellwether']);
   equal(
     'a second tick appends',
-    setBrandSelected(['Label A'], 'Label B', true),
-    ['Label A', 'Label B']
+    setBrandSelected(['Bellwether'], 'Coralfield', true),
+    ['Bellwether', 'Coralfield']
   );
-  equal('unticking removes exactly that brand', setBrandSelected(['Label A', 'Label B'], 'Label A', false), [
-    'Label B',
+  equal('unticking removes exactly that brand', setBrandSelected(['Bellwether', 'Coralfield'], 'Bellwether', false), [
+    'Coralfield',
   ]);
   // The tick lands on the catalogue's spelling (the label the user clicked), and the
   // case-insensitive identity means it replaces the earlier entry rather than joining it.
   equal(
     'ticking a brand already selected in another case does not duplicate it',
-    setBrandSelected(['mybrand'], 'Mybrand', true),
-    ['Mybrand']
+    setBrandSelected(['anchorline'], 'Anchorline', true),
+    ['Anchorline']
   );
   equal(
     '…and it is still one entry, no matter which case was stored first',
-    setBrandSelected(['Mybrand'], 'mybrand', true),
-    ['mybrand']
+    setBrandSelected(['Anchorline'], 'anchorline', true),
+    ['anchorline']
   );
   equal(
     'unticking in another case still removes it',
-    setBrandSelected(['Mybrand'], 'MYBRAND', false),
+    setBrandSelected(['Bellwether'], 'BELLWETHER', false),
     []
   );
-  equal('a blank value is not a tick', setBrandSelected(['Label A'], '   ', true), ['Label A']);
+  equal('a blank value is not a tick', setBrandSelected(['Bellwether'], '   ', true), ['Bellwether']);
   equal(
     'a non-array stored value still reads as a selection',
-    setBrandSelected('Label A', 'Label B', true),
-    ['Label A', 'Label B']
+    setBrandSelected('Bellwether', 'Coralfield', true),
+    ['Bellwether', 'Coralfield']
   );
 
   // The stored shape: an empty selection is an *absent* knob (null), which is "every brand"
   // to `_brand_selected()` and is what `updateKnob()` deletes — never `[]`.
   equal('nothing selected stores null, not an empty array', brandsFromPicker([]), null);
-  equal('a selection stores the values unshaped', brandsFromPicker(['Label A', 'Label B']), [
-    'Label A',
-    'Label B',
+  equal('a selection stores the values unshaped', brandsFromPicker(['Bellwether', 'Coralfield']), [
+    'Bellwether',
+    'Coralfield',
   ]);
   equal('a selection with no known brands is still stored', brandsFromPicker(['Unscraped Brand']), [
     'Unscraped Brand',
@@ -208,16 +208,16 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
     selectedBrandEntries(typed, OPTIONS).map((entry) => [entry.value, entry.unknown]),
     [['A Brand Not Scraped Yet', true]]
   );
-  equal('a known brand is not reported as missing', missingBrandNames(['Label A'], OPTIONS), []);
-  // The reported defect shape: a typo, `Lable A` for `Label A`. It is still accepted (the user may
+  equal('a known brand is not reported as missing', missingBrandNames(['Bellwether'], OPTIONS), []);
+  // The reported defect shape: a typo, `Bellwethr` for `Bellwether`. It is still accepted (the user may
   // know something the catalogue does not) but the rule row says it will never match.
-  const typo = setBrandSelected([], 'Lable A', true);
-  equal('a typo is accepted rather than silently corrected', typo, ['Lable A']);
-  equal('…and it is called out as unknown', missingBrandNames(typo, OPTIONS), ['Lable A']);
+  const typo = setBrandSelected([], 'Bellwethr', true);
+  equal('a typo is accepted rather than silently corrected', typo, ['Bellwethr']);
+  equal('…and it is called out as unknown', missingBrandNames(typo, OPTIONS), ['Bellwethr']);
   equal(
     '…in words the row can show',
     describeBrandSelection(typo, OPTIONS),
-    'Lable A is not in the catalogue, so nothing is filed under it yet.'
+    'Bellwethr is not in the catalogue, so nothing is filed under it yet.'
   );
 }
 
@@ -227,17 +227,17 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
 
 {
   // Rule 4's live knob on 2026-11-11, plus a brand the catalogue no longer carries.
-  const stored = ['label a', 'mybrand', 'label b', 'label c', 'Discontinued Label'];
+  const stored = ['bellwether', 'anchorline', 'coralfield', 'draftwood', 'Discontinued Label'];
   const entries = selectedBrandEntries(stored, OPTIONS);
   equal('every stored value keeps an entry', entries.length, stored.length);
   equal(
     'the four catalogue brands are known, the fifth is not',
     entries.map((entry) => [entry.value, entry.unknown]),
     [
-      ['label a', false],
-      ['mybrand', false],
-      ['label b', false],
-      ['label c', false],
+      ['bellwether', false],
+      ['anchorline', false],
+      ['coralfield', false],
+      ['draftwood', false],
       ['Discontinued Label', true],
     ]
   );
@@ -256,7 +256,7 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
   );
   equal(
     'one known brand reads as a singular',
-    describeBrandSelection(['Label A'], OPTIONS),
+    describeBrandSelection(['Bellwether'], OPTIONS),
     '1 brand selected'
   );
   equal(
@@ -270,12 +270,12 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
   equal('the unknown entry is not dropped from the value', brandsFromPicker(stored), stored);
   equal(
     'a duplicate stored value is shown once',
-    selectedBrandEntries(['label a', 'LABEL A'], OPTIONS).length,
+    selectedBrandEntries(['bellwether', 'BELLWETHER'], OPTIONS).length,
     1
   );
   equal(
     'blank stored values are not entries',
-    selectedBrandEntries(['', '  ', 'label a'], OPTIONS).length,
+    selectedBrandEntries(['', '  ', 'bellwether'], OPTIONS).length,
     1
   );
 }
@@ -285,11 +285,11 @@ const OPTIONS: BrandOption[] = brandOptionsFromCatalogue(CATALOGUE);
  * -------------------------------------------------------------------------*/
 
 {
-  equal('a plain name is its own slug', brandSlug('Example'), 'Example');
+  equal('a plain name is its own slug', brandSlug('Bellwether'), 'Bellwether');
   equal(
     'spaces and punctuation become underscores',
-    brandSlug('Example House POUR HOMME'),
-    'Example_House_POUR_HOMME'
+    brandSlug('Yohji Yamamoto POUR HOMME'),
+    'Yohji_Yamamoto_POUR_HOMME'
   );
   equal(
     'an accented name is still usable as an id',

@@ -6,16 +6,33 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { 
   MASTER_CATALOG, 
+  BRAND_UMBRELLAS,
   BrandEntry, 
   buildMercariUrl, 
   buildRakutenUrl 
 } from "./data/catalog";
+// §T70: one brand however the stores spelled it, and one house however many lines it has. The
+// brand filter used to be `item.brandName !== selectedBrand` -- an exact compare that dropped
+// every row filed under a store's own spelling. Both the predicate and the round-robin key now
+// come from this one module, so they cannot disagree. See `brandMatch.test.ts` (61 checks).
+import {
+  matchesBrandInUmbrella,
+  umbrellaLabel,
+} from "./utils/brandMatch";
+// §T86: the feed's brand dropdown reads `GET /api/brands` — one fetch client (`notifierApi`) and
+// one set of rules (`utils/brandDropdown`). `MASTER_CATALOG` is no longer an option source.
+import { BrandSourceState, fetchBrandSource } from "./utils/brandDropdown";
+import { notifierApi } from "./utils/notifierApi";
 import { INITIAL_LISTINGS } from "./data/seedListings";
 import { hydrateDisabledPlatforms, isPlatformDisabled } from "./data/platformPolicy";
 import { PLATFORM_CONFIGS } from "./data/platforms";
 import { ListingItem, PlatformType, ProductCategory, ListingCategory, ScanProgress, ScanStatusPayload, PlatformScanStatus, ViewMode, Currency, FeedSortKey, FeedWindowCount } from "./types";
-import { compareListedDesc, countListedDates, interleaveByBrand } from "./utils/interleave";
-import { toFeedSortKey } from "./utils/sortOptions";
+// §T93 part 3: the orderings themselves (`compareListedDesc`, `interleaveByBrand`) are no
+// longer applied here — the server orders the window. Only the §T20 coverage counter is used.
+import { countListedDates } from "./utils/interleave";
+// §T93 part 3: which sort modes the server answers (`?sort=`) and which stay client-side —
+// one list shared by the request and the render, so they cannot disagree.
+import { isClientSortKey, requestSortKey, serverSortKey, toFeedSortKey } from "./utils/sortOptions";
 // §T59: the `Last 30 days` / `All time` toggle is a real filter that really diverges, but a
 // table younger than 30 days makes the two modes *necessarily* identical — so the UI states the
 // actual data age instead of leaving an unchanged result looking like a broken button. The
@@ -48,6 +65,14 @@ import { ScanBanner } from "./components/ScanBanner";
 import { CaptchaPanel } from "./components/CaptchaPanel";
 import { NotifierPanel } from "./components/NotifierPanel";
 import { RetentionSettings } from "./components/RetentionSettings";
+// §T78: the daemon's cadence — the cheap sweep and the full resweep, separately.
+import { ScanScheduleSettings } from "./components/ScanScheduleSettings";
+// §T74: the Brands page — the UI half of the brands split (§T73 is the API).
+import { BrandsPage } from "./components/BrandsPage";
+// §T71: "Mark all seen" is one component rendered in the FilterBar AND in the bottom pager
+// bar, from one handler and one count — the §T41 shape. Wording and colour live in
+// `utils/seenAction.ts`, pinned by `seenAction.test.ts`.
+import { MarkAllSeenButton } from "./components/MarkAllSeenButton";
 
 /**
  * Default noVNC endpoint (matches config.py VNC_URL); used only until the backend
@@ -79,7 +104,6 @@ const resolveVncUrl = (vncUrl?: string): string => {
     return raw;
   }
 };
-import { calculateDiscount } from "./utils/formatters";
 import {
   queryLiveExchangeRate,
   getCachedExchangeRate,
@@ -103,6 +127,51 @@ import {
 } from "./utils/columns";
 import { dedupeMarketplaceDuplicates } from "./utils/dedupe";
 import { mapScanStatus, platformScanStatesFromTargets } from "./utils/scanStatus";
+// §T84: the scan path's total readers. Every network answer becomes a tag here, and every
+// status payload is shape-gated before it can reach a render-phase `useMemo`.
+import {
+  describeFailedCheck,
+  describeScanStart,
+  isScanStatusPayload,
+  parseJsonResponse,
+  parseScanResponse,
+  sanitiseScanStatusPayload,
+  scanApiUrl,
+  scanPollBackoffMs,
+  scanPollGivenUp,
+  SCAN_STATUS_UNREACHABLE,
+  type ParsedResponse,
+  type ResponseLike,
+} from "./utils/scanRequest";
+import { LastPullPayload } from "./utils/lastPull";
+// §T82: the watchlist is the SERVER's list, keyed by `itemKey`. These are the pure rules
+// (query flag, §T22 read, the one-shot localStorage migration, the star's identity) so the
+// suite can pin them without a DOM.
+import {
+  clearLegacyWatchlist,
+  isWatchlisted,
+  migrationSucceeded,
+  planLocalStorageMigration,
+  readLegacyWatchlist,
+  withWatchlist,
+  watchlistEmptyMessage,
+  watchlistQueryParams,
+  watchlistStatusLine,
+} from "./utils/watchlist";
+// §T83: the feed search. The SERVER decides which rows exist (`?q=` on `/api/listings` and
+// `/api/listings/count`); this module only wires the debounce, the query string, the page
+// reset, the §T22 authority rule and the pager's sentence. The client-side predicate is
+// kept below as a defence — where the two disagree, the server wins.
+import {
+  clearSearch,
+  normaliseSearchTerm,
+  reconcileSearchRows,
+  searchDebounceMs,
+  searchPageAfter,
+  searchPagerLabel,
+  searchQueryParams,
+  searchWindowCount,
+} from "./utils/feedSearch";
 import {
   AppDestination,
   DEFAULT_DESTINATION,
@@ -232,6 +301,20 @@ interface FeedPagerState {
    * the 30-day window. `null` when the backend did not say — never guessed here.
    */
   retentionDays: number | null;
+  /**
+   * §T71: the "Mark all seen" control, carried by this object for the same reason the page
+   * number is — the footer bar is where a reader finishes, so the bulk action has to be
+   * reachable there, and it must be the **same** `pageCount` and the **same** handler as
+   * the FilterBar instance.
+   *
+   * §T93 part 2: `pageCount` is **`filteredListings.length`** — the rows the grid is
+   * showing on this page — because that is the exact set `handleMarkAllSeen()` writes. It used
+   * to be `listings.length - seenIds.length` (the loaded *window*, up to 2,000 rows) while the
+   * write covered the page, which is where "Mark 100 seen" / "Mark 98 seen" came from: a
+   * label counting one set and a button writing another.
+   */
+  pageCount: number;
+  onMarkAllSeen: () => void;
 }
 
 interface FeedPagerProps {
@@ -281,6 +364,8 @@ function FeedPager({ id, pager, pageSizeSelectId, className }: FeedPagerProps) {
     onToggleAllTime,
     windowAge,
     retentionDays,
+    pageCount,
+    onMarkAllSeen,
   } = pager;
 
   // §T59: worded once, here, from the API's own numbers. `windowCollapse` is the sentence
@@ -304,9 +389,12 @@ function FeedPager({ id, pager, pageSizeSelectId, className }: FeedPagerProps) {
         >
           ‹ Prev
         </button>
-        <span className="font-mono px-1">
-          Page {page + 1}
-          {totalPages !== null ? ` of ${totalPages}` : ""}
+        <span className="font-mono px-1" id={`${id}-page`}>
+          {/* §T83: `of N` is the denominator of the CURRENT result set. With a search applied
+              that is the number of matches, so a narrow search reads `Page 1 of 1` — the
+              user's "putting it into 1 page". The wording (and the zero-match and
+              unanswered cases) is pinned in `utils/feedSearch.test.ts`. */}
+          {searchPagerLabel({ total: windowTotal, pageSize }, page + 1)}
         </span>
         <button
           type="button"
@@ -378,6 +466,10 @@ function FeedPager({ id, pager, pageSizeSelectId, className }: FeedPagerProps) {
           (§T33/§T54's words-not-colour rule), and an existing gap between the modes is
           stated with its size instead of being left for the user to notice. */}
       <span className="ml-auto flex flex-wrap items-center gap-x-2 gap-y-1">
+        {/* §T71: the bulk action joins the pager at the BOTTOM of the page, so it is reachable
+            where the reading ends — the same reason §T41 put Next there. One component, one
+            handler, one disabled rule; `FooterSeenSlot` renders nothing in the top bar. */}
+        <FooterSeenSlot barId={id} pager={pager} />
         <span
           id={`${id}-window-age`}
           className="font-mono text-[10px] text-slate-400 px-1.5 py-0.5 rounded bg-slate-800/70 border border-slate-700"
@@ -419,6 +511,27 @@ function FeedPager({ id, pager, pageSizeSelectId, className }: FeedPagerProps) {
 }
 
 /**
+ * Where the §T71 copy of "Mark all seen" sits: inside the pager bar when the pager is the
+ * **bottom** one (`#feed-pager-bottom`), and nowhere when it is the top one.
+ *
+ * The id is what decides, not a separate prop, because the id is already the one thing that
+ * distinguishes the two instances (§T41) and a second "am I the footer?" flag would be a
+ * second thing to keep in agreement with it. The same `MarkAllSeenButton` component renders
+ * the FilterBar instance, from the same `pageCount` (§T93) and the same `onMarkAllSeen`, so
+ * the button, its count and its disabled state exist once and appear twice.
+ */
+function FooterSeenSlot({ barId, pager }: { barId: string; pager: FeedPagerState }) {
+  if (barId !== "feed-pager-bottom") return null;
+  return (
+    <MarkAllSeenButton
+      id="btn-mark-all-seen-footer"
+      pageCount={pager.pageCount}
+      onMarkAllSeen={pager.onMarkAllSeen}
+    />
+  );
+}
+
+/**
  * The icon each destination carries in the burger menu (§T51).
  *
  * Same icons the tabs used, so the menu reads as the tab bar re-homed rather than
@@ -431,6 +544,10 @@ const DESTINATION_ICONS: Record<AppDestination, React.ReactNode> = {
   builder: <SlidersHorizontal className="w-4 h-4" />,
   targets: <Layers className="w-4 h-4" />,
   notifier: <Bell className="w-4 h-4" />,
+  // §T74: the Brands page. `Bookmark` rather than `ShoppingBag`, because `catalog`
+  // already holds the bag and the two are different things — the catalogue is the
+  // list of brands, `catalog` is one card per brand with direct links.
+  brands: <Bookmark className="w-4 h-4" />,
   python: <Terminal className="w-4 h-4" />,
   options: <Settings className="w-4 h-4" />,
 };
@@ -640,15 +757,30 @@ export default function App() {
   // cache or the demo seed and must not be written back as if it were authoritative.
   const [hasBackendSnapshot, setHasBackendSnapshot] = useState(false);
 
-  // Watchlist State
-  const [watchlist, setWatchlist] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem("jdf_watchlist");
-      return saved ? JSON.parse(saved) : ["lst-01", "lst-03"];
-    } catch {
-      return ["lst-01", "lst-03"];
-    }
-  });
+  // §T82: the saved-listings watchlist is **the server's**, keyed by `itemKey`.
+  //
+  // What this replaced, and why both halves of the user's report were real:
+  //  - the list was `localStorage['jdf_watchlist']`, an array of **row ids** (`be-12`, as
+  //    mapped by `syncListingsFromBackend()`) seeded with `["lst-01", "lst-03"]`, two
+  //    placeholder ids no table ever held — so it died with the browser profile;
+  //  - `filteredListings` applied it over the current page's rows, so a saved item on page 2
+  //    could not match, the grid came back empty and toggling the filter off was the only
+  //    way out. The filter is now a SERVER query (`?watchlist=true` on `/api/listings` and
+  //    `/api/listings/count`), which is what lets it reach any page.
+  //
+  // `watchlist` still holds `itemKey`s (not ids) because the star, the modal and the filter
+  // all ask "is this row saved?" — one representation, `utils/watchlist.ts`'s rule.
+  const [watchlist, setWatchlist] = useState<string[]>([]);
+  /** `GET /api/watchlist`'s sentence-forming facts; `null` until it answers (never `0`). */
+  const [watchlistInfo, setWatchlistInfo] = useState<{
+    rescanHours: number | null;
+    removalMisses: number | null;
+  }>({ rescanHours: null, removalMisses: null });
+  /**
+   * §T82: the one-shot migration of the old browser key. `false` until a read has settled,
+   * so the feed's first paint cannot fire a request for a list that is about to be replaced.
+   */
+  const [watchlistMigrated, setWatchlistMigrated] = useState(false);
 
   // Paged feed window (TASKS.md §T17, page-size selector added in §T23). `feedPage` is
   // 0-based; `feedTotal` comes from /api/listings/count with the *same* filters (platform
@@ -688,9 +820,143 @@ export default function App() {
   const feedHasNext = feedTotalPages === null ? true : feedPage + 1 < feedTotalPages;
 
   // Filters & Controls State
+  /**
+   * §T83: what the box holds, character for character — the input is controlled by this, so
+   * typing is never laggy. It is NOT what the feed is filtered by.
+   */
   const [searchTerm, setSearchTerm] = useState("");
+  /**
+   * §T83: the term the SERVER has been asked about — committed after a short pause
+   * (`searchDebounceMs()`, 300 ms), so a 6-keystroke word is one query, not six. The feed
+   * request and `/api/listings/count` both carry **this** value, so the rows and the pager's
+   * denominator can never describe two different searches. Clearing the box commits
+   * immediately.
+   */
+  const [searchCommitted, setSearchCommitted] = useState("");
+  const searchDebounceRef = useRef<number | null>(null);
+  const searchCommittedRef = useRef("");
+  /**
+   * §T83: the term the feed currently RENDERS. When the server was asked about a term, only
+   * rows that still answer it may be drawn — so a stale page cannot survive under a new
+   * search (the §T22 rule, applied to the one request whose result is authoritative).
+   * Blank once the debounce commits, so clearing never filters.
+   */
+  const [searchApplied, setSearchApplied] = useState("");
+
+  /**
+   * §T83: commit a new search term — restart at page 1 and refetch the same query the box
+   * now describes. Fired by the debounce effect below, never per keystroke.
+   */
+  const commitSearch = (raw: string) => {
+    const term = raw.trim();
+    const previous = searchCommittedRef.current;
+    if (term === previous) return;
+    searchCommittedRef.current = term;
+    setSearchCommitted(term);
+    setSearchApplied(term);
+    // A new term is a new result set (and clearing restores the unsearched feed), so the
+    // walk restarts at page 1. The request itself is sent by the effect below, which owns
+    // the one call site for `q` — `searchQueryParams()` puts `q` beside brand/platform/page.
+    if (searchPageAfter(previous, term) === 0) setFeedPage(0);
+    setListings([]);
+  };
+
+  /**
+   * §T83: the search box. `searchTerm` is the input's value (never filtered on directly);
+   * the debounce effect above commits it to the server after 300 ms, or at once on a clear.
+   */
+  const handleSearchChange = (next: string) => {
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    setSearchTerm(next);
+    // Clearing is not a search: commit now, so the unsearched feed and its pager
+    // denominator come back without a visible delay (acceptance d).
+    if (normaliseSearchTerm(next) === null && searchCommittedRef.current !== "") {
+      commitSearch(clearSearch(next));
+    }
+  };
+
+  /**
+   * §T83: the debounce. Typing sets `searchTerm`; `searchDebounceMs()` after the last
+   * keystroke the term is committed and ONE query runs — not one per keystroke. A blank
+   * term needs no timer and is committed by `handleSearchChange` on the keystroke itself.
+   */
+  useEffect(() => {
+    if (normaliseSearchTerm(searchTerm) === null) return;
+    if (normaliseSearchTerm(searchTerm) === normaliseSearchTerm(searchCommittedRef.current)) return;
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
+      commitSearch(searchTerm);
+    }, searchDebounceMs(searchTerm));
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+    };
+    // `commitSearch` is intentionally not a dependency: it closes over the same state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchTerm]);
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformType | "all">("all");
   const [selectedBrand, setSelectedBrand] = useState("all");
+  /**
+   * §T86: the brand dropdown's source — `GET /api/brands`, read here and passed to `FilterBar`.
+   *
+   * Before this card the dropdown rendered `MASTER_CATALOG`, a TypeScript array compiled into
+   * the bundle, so a brand created on the Brands page (§T74/T75) never appeared. One reader, one
+   * cache: `brandSource` carries the rows *and* whether that read is in flight or failed, so the
+   * component can say so instead of showing a stale or silently empty list.
+   *
+   * Refetch points (acceptance c — no app reload):
+   *  1. **on entering the feed view** — the dropdown's own surface, so a brand added on the
+   *     Brands page is there the moment the user comes back to the feed;
+   *  2. **after the Brands page's own create / edit / delete success**, through
+   *     `handleBrandsChanged()` passed down to it;
+   *  3. **once at boot**, because the feed is the default view.
+   * A day-old tab that never leaves the feed keeps what it has; pressing the Brands page's own
+   * Refresh does not re-read it, and §T86 does not pretend otherwise.
+   */
+  const [brandSource, setBrandSource] = useState<BrandSourceState>({
+    status: "loading",
+    rows: [],
+    error: "",
+  });
+  /** Sequence guard: a slow answer must not overwrite a newer one (the §T74 preview rule). */
+  const brandFetchSeq = useRef(0);
+  const [brandsRevision, setBrandsRevision] = useState(0);
+  /** Called by the Brands page after a successful create / edit / delete. */
+  const handleBrandsChanged = () => setBrandsRevision((n) => n + 1);
+
+  /**
+   * §T86: read the brand catalogue for the feed's dropdown.
+   *
+   * `fetchBrandSource()` (utils/brandDropdown.ts) owns the answer's classification — ok / in
+   * flight / failed / empty — and `notifierApi.listActiveBrands()` is the one HTTP client; this
+   * effect only decides *when* to ask, and drops an answer a newer read has superseded.
+   */
+  useEffect(() => {
+    const seq = brandFetchSeq.current + 1;
+    brandFetchSeq.current = seq;
+    const controller = new AbortController();
+    // In flight: the component renders a disabled "Loading brands…" and NO list, never a stale
+    // one — `brandFilterOptions()` returns the placeholder alone while the status is `loading`.
+    // `rows` is kept so an aborted re-read (a quick view change) does not erase a list that was
+    // already correct; `fetchBrandSource()` empties it on every genuine failure.
+    setBrandSource((prev) => ({ status: "loading", rows: prev.rows, error: "" }));
+    void fetchBrandSource((signal) => notifierApi.listActiveBrands(signal), controller.signal).then(
+      (next) => {
+        if (seq !== brandFetchSeq.current) return; // superseded or aborted: discard whole
+        setBrandSource(next);
+      }
+    );
+    return () => controller.abort();
+    // The two refetch triggers: entering the feed, and a successful write on the Brands page.
+    // (`selectedTab === "feed"` as a dependency, not `selectedTab`, so moving between two
+    // non-feed views does not re-read a list neither of them shows.)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTab === "feed", brandsRevision]);
   /**
    * §T53: the category filter is a **set** of buckets, not one value. An empty array is
    * "no category constraint" — what `'all'` used to mean — and the *All Items* checkbox's
@@ -888,7 +1154,27 @@ export default function App() {
     fetch(`${API_BASE}/api/items/${id}/view`, { method: "POST" }).catch(() => {});
   };
 
-  // Mark all current visible items as viewed
+  /**
+   * §T93 part 2: "Mark all seen" is **this page**, and the label now says so.
+   *
+   * What it writes is unchanged — every row `filteredListings` is showing, i.e. the current
+   * page after every filter — and that is the scope the words and the count come from
+   * (`utils/seenAction.ts`). What changed is the *count*: the label used to print
+   * `listings.length - seenIds.length` (the loaded window, up to 2,000 rows) while this wrote
+   * only the page, which is the reported "Mark 100 seen" for a page of 100 out of 600.
+   *
+   * Option (a) of the §T93 card, deliberately: a feed-scoped bulk write is ~72,000 rows and
+   * belongs to its own card with a confirmation step and a dry-run count (the §T56/§T62
+   * precedent), not to a one-click button among the filters.
+   *
+   * The seen state this writes stays **browser-local** (`localStorage['jdf_seen_items']`,
+   * keyed by row id). The backend does have a `viewed_items` table and `POST
+   * /api/items/{item_key}/view`, which each card's own click already writes, but nothing
+   * *reads* it back: `GET /api/items/viewed` has no client caller, so `seenIds` is this
+   * browser's list. Consequence, stated rather than hidden: a second browser shows nothing as
+   * seen, and "Hide Seen" / "Unseen First" are per-browser. §T93 does not change that — moving
+   * the read path is its own card, because it changes what a brand-new browser shows.
+   */
   const handleMarkAllSeen = () => {
     const visibleIds = filteredListings.map(it => it.id);
     setSeenIds(prev => {
@@ -1043,9 +1329,13 @@ export default function App() {
   // Token we already auto-opened the panel for, so closing it while a challenge
   // is still pending does not make the poll pop it open again every 2.5s.
   const autoOpenedCaptchaRef = useRef<string | null>(null);
-  // Real timestamp of the last time listings were pulled from the marketplaces.
-  // Null means we don't know yet (e.g. backend not connected / no scan recorded).
-  const [lastPulledAt, setLastPulledAt] = useState<Date | null>(null);
+  // §T68: when the newest pull **finished**, exactly as the server reports it — the UTC
+  // stamp, the age it measured, and the clock it measured with. Deliberately *not* a
+  // `Date` built here: the old code stamped `new Date()` when a UI-triggered scan stopped
+  // and parsed the stored naive-UTC text as local time on the `/api/stats` path, so the
+  // label was plausible and wrong by the UTC offset. `null` means "not answered yet (or
+  // this backend does not report it)", and the banner says `unknown` rather than guessing.
+  const [lastPull, setLastPull] = useState<LastPullPayload | null>(null);
 
   // Query Builder State
   const [qbPlatform, setQbPlatform] = useState<"mercari" | "rakuten">("mercari");
@@ -1057,10 +1347,51 @@ export default function App() {
   const [qbSort, setQbSort] = useState<"date" | "price">("date");
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
-  // Sync with LocalStorage
-  useEffect(() => {
-    localStorage.setItem("jdf_watchlist", JSON.stringify(watchlist));
-  }, [watchlist]);
+  /**
+   * §T82: read the saved list from the server — and migrate the old browser key **once**.
+   *
+   * Order matters: the old key is read first, translated from row ids to `itemKey`s using the
+   * rows this client has in hand, posted to `/api/watchlist/migrate`, and deleted only when
+   * the server says every write landed (`clear_local_key`). Then the list is re-read from the
+   * server, which is authoritative from here on (§T22: an empty successful answer is the
+   * answer). A failed read leaves the previous list alone rather than emptying it.
+   */
+  const syncWatchlistFromBackend = async (rows: ListingItem[] = []) => {
+    const legacy = readLegacyWatchlist(typeof localStorage === "undefined" ? null : localStorage);
+    if (legacy.length) {
+      const plan = planLocalStorageMigration(legacy, rows);
+      if (Object.keys(plan.mapped).length) {
+        const answer = await notifierApi.migrateWatchlist({ ids: plan.ids, mapped: plan.mapped });
+        if (migrationSucceeded({ ok: answer.status !== null && answer.status < 400, clear: answer.data?.clear_local_key })) {
+          clearLegacyWatchlist(typeof localStorage === "undefined" ? null : localStorage);
+          console.info(
+            `[watchlist] migrated ${answer.data?.migrated ?? 0} saved listing(s) from this browser; ` +
+              `unmapped ids (no longer loaded here): ${plan.unmapped.join(", ") || "none"}`
+          );
+        } else {
+          console.warn("[watchlist] migration incomplete — the browser list is kept for the next load");
+        }
+      } else if (plan.unmapped.length) {
+        // Nothing to migrate and nothing it could map to: the ids were the placeholders the
+        // pre-§T82 seed carried. Drop the key rather than retrying it forever.
+        clearLegacyWatchlist(typeof localStorage === "undefined" ? null : localStorage);
+      }
+    }
+
+    const answer = await notifierApi.getWatchlist();
+    const ok = answer.status !== null && answer.status < 400;
+    setWatchlist((previous) => withWatchlist(previous, { ok, payload: answer.data }));
+    if (ok && answer.data) {
+      setWatchlistInfo({
+        rescanHours: typeof answer.data.rescan_hours === "number" ? answer.data.rescan_hours : null,
+        removalMisses:
+          typeof answer.data.removal_rule?.consecutive_misses === "number"
+            ? answer.data.removal_rule.consecutive_misses
+            : null,
+      });
+    }
+    setWatchlistMigrated(true);
+  };
 
   useEffect(() => {
     // §T22: only a list the backend actually answered for is worth caching. Writing
@@ -1073,10 +1404,83 @@ export default function App() {
     }
   }, [listings, hasBackendSnapshot]);
 
+  /**
+   * §T82: the saved list at boot, **before** any saved-filter request can be sent.
+   *
+   * Runs once. The feed's own effect (`selectedBrand` / `selectedPlatform` / `searchCommitted`)
+   * is what re-reads the rows later; this one only settles the list so `watchlistMigrated`
+   * flips once and the migration happens exactly once per browser.
+   */
+  useEffect(() => {
+    void syncWatchlistFromBackend(listings);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * §T82: toggling the saved filter is a NEW QUERY, not a new client predicate.
+   *
+   * On: restart the walk at page 1 and refetch with `?watchlist=true`, so a saved item on
+   * page 9 is found. Off: the same walk, without the parameter — the ordinary feed comes
+   * back, which is the half of the report the old client-side filter could not honour while
+   * the loaded page held none of the saved rows.
+   */
+  useEffect(() => {
+    if (!watchlistMigrated) return; // the first request must carry the migrated list
+    void syncListingsFromBackend(selectedBrand, { page: 0, append: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchlistOnly]);
+
+  /**
+   * §T93 part 3: changing the sort is a NEW QUERY, not a re-sort of the page.
+   *
+   * `?sort=` orders the whole filtered window, so the rows on screen must come from a request
+   * that carried the new order — restarting at page 1 for the same reason the saved filter does
+   * (page 3 of a new order is a different set of rows). Only the modes the server answers are
+   * requested; `brand-roundrobin` and `unseen-first` send no `sort` and therefore refetch
+   * nothing (`requestSortKey()` returns `null`, and the guard skips the round trip).
+   */
+  useEffect(() => {
+    if (!requestSortKey(sortPref, selectedPlatform)) return;
+    void syncListingsFromBackend(selectedBrand, { page: 0, append: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sortPref]);
+
+  /**
+   * §T82: save / unsave — **the server is the write**, the local list is its echo.
+   *
+   * The signature still takes the row's `id` because that is what the four listing surfaces
+   * already pass (`ListingCard` / `ListingRow` / `ListingDetailModal` / `ListingCompactCard`).
+   * The id is resolved to the row's `itemKey` here — `item_key` is the identity the server
+   * stores (stable across rescans; a row id is not) — and an id that is not in hand is
+   * **refused rather than guessed**: inventing a key would save the wrong listing.
+   */
   const handleToggleWatchlist = (id: string) => {
-    setWatchlist(prev => 
-      prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
-    );
+    const row =
+      listings.find((it) => it.id === id) ||
+      dedupedListings.find((it) => it.id === id) ||
+      (selectedItemForDetail && selectedItemForDetail.id === id ? selectedItemForDetail : undefined);
+    const itemKey = (row?.itemKey || "").trim();
+    if (!itemKey) {
+      console.warn(`[watchlist] no item_key for listing ${id}: the save was not sent`);
+      return;
+    }
+    // Optimistic: the star flips now (it is a one-bit toggle), and the server's answer
+    // replaces the whole list when it lands — §T22, an empty successful answer included.
+    setWatchlist((prev) => (prev.includes(itemKey) ? prev.filter((k) => k !== itemKey) : [...prev, itemKey]));
+    void notifierApi
+      .toggleWatchlist(itemKey)
+      .then((answer) => {
+        if (answer.status === null || answer.status >= 400) {
+          console.warn(`[watchlist] ${itemKey}: the server refused the toggle — re-reading the list`);
+        }
+        return syncWatchlistFromBackend(listings);
+      })
+      .catch((err) => console.warn(`[watchlist] ${itemKey}: toggle failed (${err}); re-reading the list`))
+      .finally(() => {
+        // A saved/unsaved row changes *which* rows the saved filter serves, so the pager's
+        // denominator must move with it (§T28) — otherwise "Page 1 of 1" outlives the save.
+        if (watchlistOnly) void syncListingsFromBackend(selectedBrand, { page: 0, append: false });
+      });
   };
 
   // Dedupe marketplace (mercari/rakuten) listings that repeat a consignment chain
@@ -1134,15 +1538,18 @@ export default function App() {
     return order.filter(c => present.has(c));
   }, [dedupedListings]);
 
-  // §T52: does this brand+platform window promise rows the grid cannot show?
+  // Does this brand+platform window hold more rows than this *page* shows?
   //
   // `feedPlatformTotals` is the pill count (server-side, over the whole window);
-  // `dedupedListings` is what the page actually holds. A row filed under a
-  // `brand_name` the catalogue filter does not expect -- a store's own spelling
-  // ("commedesgarcons", "コムデギャルソン") -- is *counted* by the pill and then
-  // filtered out client-side, which is exactly the 2026-11-11 report: "number
-  // shown, no listings". The write path now files canonical labels; this is the
-  // honest read for the rows already stored, until the backfill card runs.
+  // `dedupedListings` is what the page actually holds.
+  //
+  // §T52 introduced this banner because a row filed under a store's own spelling
+  // ("commedesgarcons", "コムデギャルソン") was *counted* by the pill and then dropped by an
+  // exact-match brand filter — the "number shown, no listings" report. §T70 fixed that on the
+  // read path (`matchesBrandInUmbrella` also consults the server's own `LIKE`, which keeps a
+  // filter and its count in step), so the remaining difference here is **paging**: the window
+  // has N rows and this page shows `feedPageSize` of them. Saying "filed under a store's own
+  // spelling" now would be a false explanation of a true number.
   const unlistedByBrandWindow = useMemo(() => {
     if (selectedBrand === "all") return 0;
     const counted =
@@ -1153,17 +1560,38 @@ export default function App() {
 
   // Filter & Sort listings
   const filteredListings = useMemo(() => {
-    const term = searchTerm.toLowerCase().trim();
+    // §T83: the term the SERVER was asked about — not what is currently being typed. The
+    // box's raw value must never drive the feed: during the debounce window a half-typed
+    // word would hide every row, then the answer would arrive and un-hide them.
+    //
+    // **The server wins.** `/api/listings?q=` decides which rows exist; this predicate is
+    // kept only as a defence so a row that cannot carry the term is never drawn under it.
+    // It may narrow the server's answer and never widen it — and where the two disagree the
+    // render follows the server (the rows are reconciled through `reconcileSearchRows()`,
+    // which also makes an empty successful answer authoritative, §T22).
+    const term = searchApplied.toLowerCase().trim();
     const now = new Date().getTime();
 
-    const rows = dedupedListings.filter(item => {
+    const rows = reconcileSearchRows<ListingItem>({ rows: dedupedListings, term }).filter(item => {
       // Platform filter
       if (selectedPlatform !== "all" && item.platform !== selectedPlatform) {
         return false;
       }
 
-      // Brand filter
-      if (selectedBrand !== "all" && item.brandName !== selectedBrand) {
+      // Brand filter — §T70. This used to be `item.brandName !== selectedBrand`, an exact string
+      // compare against a picker built from `catalog.ts`. The pill's *number*, however, comes
+      // from the server (`brand_name LIKE '%<brand>%'`), which does not care about case or
+      // spacing — so a row filed under a store's own spelling (`commedesgarcons`,
+      // `コムデギャルソン`, `johnlawrencesullivan`) was counted by the pill and then dropped
+      // here: the "18 in the kindal pill, none in the grid" report. Measured on the live DB
+      // 2026-11-17: 117 distinct brand_name values, 50 catalogue spellings, 67 others covering
+      // 5,883 rows.
+      //
+      // `matchesBrandInUmbrella` folds both sides (so every measured spelling matches) and then
+      // widens to the brand *house*, so `Yohji Yamamoto POUR HOMME` and `Yohji Yamamoto (All
+      // Lines)` are one pill (user decision 2026-11-18). A row nothing can name keeps its own
+      // label and stays visible under "All Designer Brands" (acceptance d) instead of vanishing.
+      if (!matchesBrandInUmbrella(item.brandName, selectedBrand, MASTER_CATALOG, BRAND_UMBRELLAS)) {
         return false;
       }
 
@@ -1206,10 +1634,17 @@ export default function App() {
         if (hoursAgo > 24) return false;
       }
 
-      // Watchlist filter
-      if (watchlistOnly && !watchlist.includes(item.id)) {
-        return false;
-      }
+      // §T93 (1): **there is no saved filter here any more.** `?watchlist=true` decides which
+      // rows exist, and this list only ever holds rows the server sent for this filter.
+      //
+      // §T82 turned the filter from `watchlist.includes(item.id)` into a server query but left
+      // this predicate as its "defence", keyed by `itemKey`. It was not harmless: `watchlist`
+      // is a *second* read of the same server list (`GET /api/watchlist`), and any moment the
+      // two reads disagreed — the toggle's optimistic add landing before the rows, a star
+      // pressed on another page, a failed re-read leaving a shorter list — the grid dropped
+      // rows the server had just said were saved, which is the reported symptom (the saved
+      // view coming up empty) rebuilt on the client. The server is the authority; a row it
+      // sends under `?watchlist=true` is saved by definition, so nothing is filtered here.
 
       // Hide already seen/viewed items
       if (hideViewed && seenIds.includes(item.id)) {
@@ -1224,67 +1659,58 @@ export default function App() {
         return false;
       }
 
-      // Search term
-      if (term) {
-        const matchesTitle = item.title.toLowerCase().includes(term);
-        const matchesBrand = item.brandName.toLowerCase().includes(term);
-        const matchesJp = item.japaneseTitle?.toLowerCase().includes(term);
-        const matchesSeller = item.sellerName?.toLowerCase().includes(term);
-        const matchesNotes = item.notes?.toLowerCase().includes(term);
-        if (!matchesTitle && !matchesBrand && !matchesJp && !matchesSeller && !matchesNotes) {
-          return false;
-        }
-      }
-
+      // §T83: the search predicate is no longer here. It ran on THIS page's rows only — the
+      // reported defect ("it only searches within the page") — and it searched `brandName`,
+      // `sellerName` and `notes`, none of which the server looks at. It now runs one level
+      // up, in `reconcileSearchRows()` over the server's own answer, on the server's own two
+      // fields (`title`, `japaneseTitle`), so the defence and the authority agree about what
+      // a match is. Everything from here on is a filter that composes WITH the search.
       return true;
     });
 
-    // §T23 brand round-robin: "the newest row of each brand, then the next of each".
-    // It is a reordering, not a pairwise comparator, so it cannot live in the `.sort()`
-    // below -- and it is the only thing that spreads a scan batch across the page, since
-    // `first_seen_at` is discovery time (one target = one burst). The page *composition*
-    // comes from `get_recent_listings()`, which ranks rows per brand for the same reason.
+    // ---------------------------------------------------------------------
+    // ORDER (§T93 part 3): **the server wins.**
+    //
+    // The whole switch that used to live here ran over `rows` — the current page — *after*
+    // `/api/listings` had chosen it, which is the report verbatim: "it seems to sort within in
+    // shown listings page and not overall". `?sort=` now orders the whole filtered window
+    // before `LIMIT`/`OFFSET`, so the globally cheapest / newest / most expensive row is
+    // first whatever page it was on, and the client must not re-order what it was served.
+    // The rule is §T22's, applied to order: the server's answer is the answer.
+    //
+    // What is left here, and why each one is left:
+    //
+    // - `brand-roundrobin` is the server's own page composition (§T23) and needs no client
+    //   step; the early return is only a guard so the loop below never runs for it.
+    // - `unseen-first` is the ONE order the server cannot answer — "seen" is
+    //   `localStorage['jdf_seen_items']`, keyed by row id, and nothing reads
+    //   `/api/items/viewed` back into it — so it is applied to the loaded rows here, by
+    //   design, and the option's hint says so (`sortOptions.ts`).
+    // (`discount-desc` left the menu with this card — a percentage of two columns is not one
+    // of the orders the server can rank by — and a value persisted by an older build maps to
+    // `null`, so no saved choice reaches here.)
     if (sortBy === "brand-roundrobin") {
-      return interleaveByBrand(rows);
+      // Nothing to do: `get_recent_listings()` serves rank 1 of each brand first and the rows
+      // are already in that order. (Interleaving them again here would be a second, private
+      // definition of §T23 — the drift this comment exists to prevent.)
+      return rows;
     }
 
-    // §T20 "Listed: Newest first": the marketplace's own posted date, falling back to
-    // `firstSeenAt` on rows that have none (most rows today -- the value shipped
-    // 2026-10-28, and Rakuten / consignment cards never expose one). The fallback keeps the
-    // order total and honest: a blank `postedAt` is neither ancient nor brand new, it just
-    // ranks where the scan found it. Comparator lives in `utils/interleave.ts` with the
-    // rest of the feed orderings so it can be unit-tested without a DOM.
-    if (sortBy === "listed-desc") {
-      return rows.sort(compareListedDesc);
-    }
-
-    return rows.sort((a, b) => {
-      if (sortBy === "date-desc") {
-        // "Newest found": discovery time only. Kept separate from `listed-desc` on purpose
-        // -- after §T20 there are two honest answers to "what is new", and merging them
-        // would hide which one the user is looking at.
-        return new Date(b.firstSeenAt).getTime() - new Date(a.firstSeenAt).getTime();
-      }
-      if (sortBy === "unseen-first") {
+    if (isClientSortKey(sortBy)) {
+      return rows.sort((a, b) => {
         const aSeen = seenIds.includes(a.id) ? 1 : 0;
         const bSeen = seenIds.includes(b.id) ? 1 : 0;
         if (aSeen !== bSeen) return aSeen - bSeen; // unseen (0) floats to top
         return new Date(b.firstSeenAt).getTime() - new Date(a.firstSeenAt).getTime();
-      }
-      if (sortBy === "price-asc") {
-        return a.price - b.price;
-      }
-      if (sortBy === "price-desc") {
-        return b.price - a.price;
-      }
-      if (sortBy === "discount-desc") {
-        const discA = calculateDiscount(a.originalPrice, a.price) || 0;
-        const discB = calculateDiscount(b.originalPrice, b.price) || 0;
-        return discB - discA;
-      }
-      return 0;
-    });
-  }, [dedupedListings, searchTerm, selectedPlatform, selectedBrand, selectedCategories, selectedCondition, selectedSize, priceDropOnly, newOnly, watchlistOnly, hideViewed, hideNoCondition, soldFilter, seenIds, sortBy, watchlist]);
+      });
+    }
+
+    // Every other mode is the server's order. A row arrives in the position the server gave
+    // it, and no comparator runs — not even as a "defence", because a client comparator would
+    // be a second opinion about what "cheapest" means (a null price, a tie) and the pager,
+    // the count and the rows would then describe two different feeds.
+    return rows;
+  }, [dedupedListings, searchApplied, selectedPlatform, selectedBrand, selectedCategories, selectedCondition, selectedSize, priceDropOnly, newOnly, watchlistOnly, hideViewed, hideNoCondition, soldFilter, seenIds, sortBy, watchlist]);
 
   /**
    * §T20 acceptance (b): how many of the rows on screen carry a real posted date.
@@ -1316,6 +1742,13 @@ export default function App() {
   const soldCount = useMemo(() => countSoldListings(dedupedListings), [dedupedListings]);
 
   // Trigger a real scan on the local Python backend (no fabricated listings).
+  //
+  // §T84: this handler is written so that **no** failure can leave the UI unusable. Every
+  // network read goes through `parseScanResponse` / `parseJsonResponse`, which return a tag
+  // instead of throwing, and every payload that feeds the banner goes through
+  // `sanitiseScanStatusPayload()`, so an unusual response cannot make the coverage strip's
+  // `useMemo` throw during render (that throw is what blanked the page on 2026-11-20 — see the
+  // `scanRequest.ts` docstring for the measurement).
   const handleTriggerScan = async () => {
     if (scanProgress.isScanning) return;
 
@@ -1325,45 +1758,45 @@ export default function App() {
     const BASE = API_BASE;
     const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
-    setScanProgress({
+    // §T84 acceptance (c): the previous code replaced the whole object here and **dropped
+    // `platforms`**, leaving `undefined` for the rest of the scan. The spread keeps every
+    // field; the three counters keep their live values until the first poll answers.
+    setScanProgress(p => ({
+      ...p,
       isScanning: true,
       currentPlatform: "Contacting local Python backend...",
       progressPercent: 5,
       itemsFound: listings.length,
       newCount: newTodayCount,
-      priceDropCount: priceDropsCount
-    });
+      priceDropCount: priceDropsCount,
+    }));
 
-    // 1. Kick off the scan.
-    try {
-      // Ask for the headed, human-solvable browser when CAPTCHA help is on: a
-      // headless browser shows the human nothing, so a challenge could only be
-      // skipped. The backend launches it onto CAPTCHA_DISPLAY (Xvfb via vnc.sh).
-      const scanParams = new URLSearchParams();
-      if (captchaPolicy) {
-        scanParams.set("allow_captcha", "true");
-        scanParams.set("headed", "true");
+    // 1. Kick off the scan. `parseScanResponse` runs the fetch itself, so a `TypeError:
+    //    Failed to fetch` (no backend) is the `unreachable` tag rather than a rejection.
+    //
+    // Ask for the headed, human-solvable browser when CAPTCHA help is on: a headless browser
+    // shows the human nothing, so a challenge could only be skipped. The backend launches it
+    // onto CAPTCHA_DISPLAY (Xvfb via vnc.sh).
+    const scanParams = new URLSearchParams();
+    if (captchaPolicy) {
+      scanParams.set("allow_captcha", "true");
+      scanParams.set("headed", "true");
+    }
+    const scanUrl = scanParams.toString()
+      ? scanApiUrl(BASE, `/api/scan?${scanParams.toString()}`)
+      : scanApiUrl(BASE, "/api/scan");
+
+    const start = await parseScanResponse(
+      () => fetch(scanUrl, { method: "POST" }) as unknown as Promise<ResponseLike>
+    );
+
+    if (start.kind !== "started") {
+      // One sentence that names *which* thing failed: unreachable / busy / refused / bad reply.
+      const message = describeScanStart(start);
+      if (start.kind === "unreachable" || start.kind === "bad-response") {
+        console.warn(describeFailedCheck(`POST ${scanUrl}`, message));
       }
-      const scanUrl = scanParams.toString()
-        ? `${BASE}/api/scan?${scanParams.toString()}`
-        : `${BASE}/api/scan`;
-      const res = await fetch(scanUrl, { method: "POST" });
-      const body = await res.json().catch(() => ({}));
-      if (res.status === 409 || body.status === "busy") {
-        setScanProgress(p => ({ ...p, isScanning: false, currentPlatform: "Backend: scan already running." }));
-        return;
-      }
-      if (res.status === 200 && body.status === "started") {
-        // scan started — fall through to polling
-      } else {
-        throw new Error(body?.message || `HTTP ${res.status}`);
-      }
-    } catch (err: any) {
-      setScanProgress(p => ({
-        ...p,
-        isScanning: false,
-        currentPlatform: `Backend not reachable (start python_app): ${err?.message ?? err}`
-      }));
+      setScanProgress(p => ({ ...p, isScanning: false, currentPlatform: message }));
       return;
     }
 
@@ -1373,22 +1806,64 @@ export default function App() {
     //    while the backend was still working.
     const deadline = Date.now() + 180 * 60 * 1000;
     let finished = false;
+    // §T84: consecutive unreadable ticks — drives the backoff, and it is the number the final
+    // message can honestly report instead of guessing.
+    let failedTicks = 0;
     while (Date.now() < deadline) {
-      await sleep(1500);
+      await sleep(scanPollBackoffMs(failedTicks));
+      // This tick cannot throw: `parseJsonResponse` returns a tag for every answer, including
+      // an HTML proxy page, an empty 502 and a dropped connection.
+      let parsed: ParsedResponse;
       try {
-        const st: ScanStatusPayload | null = await (await fetch(`${BASE}/api/scan/status`)).json();
-        // Same mapper as the persistent mount poll (src/utils/scanStatus.ts) so a
-        // browser refresh can never disagree with this loop. §T30: the interim
-        // per-platform source is passed in, and `mapScanStatus` only uses it when the
-        // backend does not report `platforms` itself.
-        if (st) lastScanStatusRef.current = st;
-        if (st?.progress) setScanProgress(p => mapScanStatus(st, p.itemsFound, scanFallbackRef.current));
-        if (!st?.is_running) {
-          finished = true;
-          break;
+        parsed = await parseJsonResponse(
+          (await fetch(`${BASE}/api/scan/status`)) as unknown as ResponseLike
+        );
+      } catch (err) {
+        // Belt and braces. Nothing above should reject, but a browser extension or an
+        // intercepting service worker can, and the poll must still tick rather than take the
+        // app down. Logged, never silent.
+        console.warn(describeFailedCheck("GET /api/scan/status", err));
+        parsed = { kind: "unparseable", status: 0, excerpt: "(fetch rejected)" };
+      }
+
+      if (parsed.kind !== "ok" || !isScanStatusPayload(parsed.body)) {
+        failedTicks += 1;
+        // Log the first failure and then once every 40 ticks (~1 min at the capped backoff):
+        // a 30-minute outage should not be 1,200 identical console lines, but it must never be
+        // silent (§T84 acceptance e).
+        if (failedTicks === 1 || failedTicks % 40 === 0) {
+          const why =
+            parsed.kind === "unparseable"
+              ? `HTTP ${parsed.status}: ${parsed.excerpt}`
+              : parsed.kind === "http-error"
+                ? `HTTP ${parsed.status}`
+                : "not a status payload";
+          console.warn(`[scan] status tick ${failedTicks} unreadable (${why}) — still polling`);
         }
-      } catch {
-        // backend briefly unreachable while scanning — keep polling
+        // Keep polling: a container restart mid-scan is exactly the reported case, and the scan
+        // itself survives on the backend (detached asyncio task). The banner says so in words.
+        setScanProgress(p => (p.isScanning ? { ...p, currentPlatform: SCAN_STATUS_UNREACHABLE } : p));
+        continue;
+      }
+
+      failedTicks = 0;
+      // The shape gate: what reaches `mapScanStatus()` cannot make it throw — this is the
+      // render-side half of §T84. The ref gets the sanitised payload too, so every later re-map
+      // is built from the same safe shape.
+      const st = sanitiseScanStatusPayload(parsed.body);
+      lastScanStatusRef.current = st;
+      // Same mapper as the persistent mount poll (src/utils/scanStatus.ts) so a browser refresh
+      // can never disagree with this loop. §T30: the interim per-platform source is passed in,
+      // and `mapScanStatus` only uses it when the backend does not report `platforms` itself.
+      if (st.progress) setScanProgress(p => mapScanStatus(st, p.itemsFound, scanFallbackRef.current));
+      // §T68: the same poll that drives the progress bar also carries the finished-at stamp, so
+      // the header updates the moment the scan ends — from the server's own answer, including
+      // the run that just closed (`record_scan_end()` writes `completed_at` before
+      // `IS_SCAN_RUNNING` flips).
+      setLastPull(st.last_pull ?? null);
+      if (!st.is_running) {
+        finished = true;
+        break;
       }
     }
 
@@ -1398,15 +1873,29 @@ export default function App() {
     //    "never scanned" about a platform this very scan just visited.
     await syncListingsFromBackend(selectedBrand);
     await refreshScanFallbackPlatforms();
+    // §T84 acceptance (c) and (d): the button is always released, and a poll that merely ran out
+    // of time says so. `scanPollGivenUp()` returns the sentence, or "" while there is time left;
+    // the old code answered "Completed" unconditionally, which was a lie the moment the cap hit.
+    const gaveUp = scanPollGivenUp(deadline, Date.now());
+    const stopReason = finished
+      ? "Completed"
+      : gaveUp
+        ? gaveUp
+        : `Backend scan still running — press the refresh button to pull new listings${
+            failedTicks > 0 ? ` (${failedTicks} status read${failedTicks === 1 ? "" : "s"} failed)` : ""
+          }`;
+    if (gaveUp) console.warn(`[scan] poll deadline exhausted after ${failedTicks} unreadable tick(s)`);
     setScanProgress(p => ({
       ...p,
-      // Only claim completion when the backend actually stopped running.
-      isScanning: !finished,
-      currentPlatform: finished
-        ? "Completed"
-        : "Backend scan still running — press the refresh button to pull new listings"
+      // Never leave the button disabled on a poll that has stopped polling: `isScanning` gates
+      // the Scan button, so `true` here would be a UI with no way out (§T84 acceptance c).
+      isScanning: false,
+      currentPlatform: stopReason,
     }));
-    setLastPulledAt(new Date());
+    // §T68 removed the `setLastPulledAt(new Date())` that used to live here. It stamped the
+    // *browser's* clock at the moment the page noticed the scan had stopped — not when the
+    // server finished — and it silently overrode the server's answer with a local guess. The
+    // status poll above now carries the real `completed_at`, measured against a UTC clock.
   };
 
   // Human-in-the-loop: tell the backend the interactive CAPTCHA was solved so the
@@ -1464,31 +1953,54 @@ export default function App() {
     const BASE = API_BASE;
     let cancelled = false;
 
+    // §T84: the persistent poll is the same failure surface as the trigger loop — it also
+    // feeds `mapScanStatus()` from a render-time state update, so it gets the same two
+    // treatments: a total read, and the sanitised shape. Its catch was silent before, which is
+    // the bug the card names; it now logs once per outage run instead of vanishing.
     const syncScanStatus = async () => {
+      let parsed: ParsedResponse;
       try {
-        const st: ScanStatusPayload | null = await (await fetch(`${BASE}/api/scan/status`)).json();
-        if (cancelled || !st) return;
-        lastScanStatusRef.current = st;
-        if (typeof st.captcha_policy === "boolean") setCaptchaPolicy(st.captcha_policy);
-        if (typeof st.vnc_url === "string") setCaptchaVncUrl(st.vnc_url);
-        if (typeof st.display === "string") setCaptchaDisplay(st.display);
-        const prog = st.progress;
-        // §T30: a backend that reports `platforms` but no `progress` still gets its
-        // coverage rendered — the two fields are independent.
-        if (prog || Array.isArray(st.platforms)) {
-          // is_running stays false for a challenge raised by a separate worker.py
-          // process, so this cannot fake a scan — it only surfaces the challenge.
-          // §T30: same fallback argument as the trigger loop, so the two polls can
-          // only differ by their sample time (T14's rule).
-          setScanProgress(p => mapScanStatus(st, p.itemsFound, scanFallbackRef.current));
-          const pending = prog.awaiting_captcha;
-          if (pending?.token && autoOpenedCaptchaRef.current !== pending.token) {
-            autoOpenedCaptchaRef.current = pending.token;
-            setShowSolvePanel(true);
-          }
+        parsed = await parseJsonResponse(
+          (await fetch(`${BASE}/api/scan/status`)) as unknown as ResponseLike
+        );
+      } catch (err) {
+        console.warn(describeFailedCheck("GET /api/scan/status (persistent poll)", err));
+        return;
+      }
+      if (cancelled) return;
+      if (parsed.kind !== "ok" || !isScanStatusPayload(parsed.body)) {
+        // The mount poll must not overwrite a good state with a guess: a blip keeps the last
+        // known answer (T14/§T30). Logged, so it is not silent.
+        console.warn(
+          `[scan] persistent status poll unreadable (${
+            parsed.kind === "unparseable" ? parsed.excerpt : `HTTP ${parsed.status}`
+          }) — keeping the last known scan state`
+        );
+        return;
+      }
+
+      const st = sanitiseScanStatusPayload(parsed.body);
+      lastScanStatusRef.current = st;
+      // §T68: the persistent poll owns the last-pull label too, so a reload — or a scan
+      // run by the daemon or a terminal — shows the server's answer within a tick.
+      setLastPull(st.last_pull ?? null);
+      if (typeof st.captcha_policy === "boolean") setCaptchaPolicy(st.captcha_policy);
+      if (typeof st.vnc_url === "string") setCaptchaVncUrl(st.vnc_url);
+      if (typeof st.display === "string") setCaptchaDisplay(st.display);
+      const prog = st.progress;
+      // §T30: a backend that reports `platforms` but no `progress` still gets its coverage
+      // rendered — the two fields are independent.
+      if (prog || Array.isArray(st.platforms)) {
+        // is_running stays false for a challenge raised by a separate worker.py process, so
+        // this cannot fake a scan — it only surfaces the challenge.
+        // §T30: same fallback argument as the trigger loop, so the two polls can only differ
+        // by their sample time (T14's rule).
+        setScanProgress(p => mapScanStatus(st, p.itemsFound, scanFallbackRef.current));
+        const pending = prog?.awaiting_captcha ?? null;
+        if (pending?.token && autoOpenedCaptchaRef.current !== pending.token) {
+          autoOpenedCaptchaRef.current = pending.token;
+          setShowSolvePanel(true);
         }
-      } catch {
-        // backend down — keep the last known state
       }
     };
 
@@ -1500,13 +2012,25 @@ export default function App() {
     };
   }, []);
 
-  // On mount, and whenever the brand or platform selection changes, (re)load the feed
-  // from the local Python backend. §T23: the platform is part of the query now, so the
-  // pill no longer filters a mixed page client-side.
+  /**
+   * On mount, and whenever the brand, the platform or the committed search term changes,
+   * (re)load the feed from the local Python backend — the one place a feed request starts.
+   *
+   * §T23: the platform is part of the query now, so the pill no longer filters a mixed page
+   * client-side. §T83: so is the search (`q`, carried by `syncListingsFromBackend()` via
+   * `searchQueryParams()`), which is what makes a search reach every page rather than the
+   * loaded one, and makes a search inside a platform view search that platform. Folding the
+   * search into this effect rather than adding a second one keeps a single call site, so the
+   * mount paint cannot fire two identical requests.
+   */
   useEffect(() => {
-    syncListingsFromBackend(selectedBrand, { page: 0, append: false });
+    syncListingsFromBackend(selectedBrand, {
+      page: 0,
+      append: false,
+      q: searchCommitted,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedBrand, selectedPlatform]);
+  }, [selectedBrand, selectedPlatform, searchCommitted]);
 
   /**
    * §T30 interim source (used only while `/api/scan/status` has no `platforms` field).
@@ -1521,26 +2045,44 @@ export default function App() {
    * platform to "unknown": a network blip must not read as "never scanned".
    */
   const refreshScanFallbackPlatforms = async () => {
+    // §T84: both reads are total (`parseJsonResponse` never throws), and the catch now logs
+    // instead of swallowing — a silent `catch {}` is what the card was filed about.
+    let targets: ParsedResponse;
+    let counts: ParsedResponse;
     try {
-      const [targetsRes, countRes] = await Promise.all([
-        fetch(`${API_BASE}/api/targets`),
-        fetch(`${API_BASE}/api/listings/count?days=all`),
+      [targets, counts] = await Promise.all([
+        fetch(`${API_BASE}/api/targets`).then(r => parseJsonResponse(r as unknown as ResponseLike)),
+        fetch(`${API_BASE}/api/listings/count?days=all`).then(r =>
+          parseJsonResponse(r as unknown as ResponseLike)
+        ),
       ]);
-      if (!targetsRes.ok || !countRes.ok) return;
-      const targets = await targetsRes.json();
-      const counts = await countRes.json();
-      if (!Array.isArray(targets)) return;
-      scanFallbackRef.current = platformScanStatesFromTargets(
-        targets as Array<{ platform?: string | null; last_scanned_at?: string | null }>,
-        (counts as FeedWindowCount | null)?.by_platform ?? {},
-        lastScanStatusRef.current?.progress?.blocked_targets
-      );
-      // Re-run the *existing* mapper so this path cannot classify on its own.
-      const last = lastScanStatusRef.current;
-      if (last) setScanProgress(p => mapScanStatus(last, p.itemsFound, scanFallbackRef.current));
-    } catch {
-      // Backend briefly unreachable — keep the last known platform states.
+    } catch (err) {
+      console.warn(describeFailedCheck("GET /api/targets + /api/listings/count", err));
+      return;
     }
+    if (targets.kind !== "ok" || !Array.isArray(targets.body)) {
+      console.warn(
+        `[scan] coverage fallback: /api/targets unreadable (${
+          targets.kind === "ok" ? "not an array" : `HTTP ${targets.status}`
+        }) — keeping the last known platform states`
+      );
+      return;
+    }
+    // A failed count read does not invalidate the target read: an absent platform really does
+    // hold 0 rows (§T22), so `{}` is the honest default here.
+    const countBody = counts.kind === "ok" ? (counts.body as FeedWindowCount | null) : null;
+    const byPlatform =
+      countBody && typeof countBody.by_platform === "object" && countBody.by_platform !== null
+        ? (countBody.by_platform as Record<string, number>)
+        : {};
+    scanFallbackRef.current = platformScanStatesFromTargets(
+      targets.body as Array<{ platform?: string | null; last_scanned_at?: string | null }>,
+      byPlatform,
+      lastScanStatusRef.current?.progress?.blocked_targets
+    );
+    // Re-run the *existing* mapper so this path cannot classify on its own.
+    const last = lastScanStatusRef.current;
+    if (last) setScanProgress(p => mapScanStatus(last, p.itemsFound, scanFallbackRef.current));
   };
 
   // Load the interim per-platform states at boot (and again when the backend's
@@ -1578,14 +2120,11 @@ export default function App() {
           message: `Online — Connected to Local Python Backend (${API_BASE || window.location.origin})`,
           stats
         });
-        // Show the time the most recent successful scan completed (from the
-        // backend's scan_runs telemetry), so the banner reflects real history.
-        const lastRun = (stats as any)?.last_run;
-        if (lastRun?.completed_at) {
-          setLastPulledAt(new Date(lastRun.completed_at));
-        } else if (lastRun?.started_at) {
-          setLastPulledAt(new Date(lastRun.started_at));
-        }
+        // §T68 deleted the `last_run` → `setLastPulledAt(new Date(...))` fallback that
+        // used to sit here. `stats.last_run.completed_at` is naive UTC text, and
+        // `new Date(text)` reads it as *local* — the exact plausible-but-wrong number the
+        // card removes. The last-pull label now comes only from `/api/scan/status`, whose
+        // poll above runs on mount and every 2.5 s.
       } else {
         throw new Error("HTTP error");
       }
@@ -1601,19 +2140,31 @@ export default function App() {
   const refreshFeedWindowCount = async (
     brand: string = "all",
     allTime: boolean = feedAllTime,
-    platform: PlatformType | "all" = selectedPlatform
+    platform: PlatformType | "all" = selectedPlatform,
+    /** §T83: the committed search term — the SAME one the feed request carries. */
+    q: string = searchCommitted
   ) => {
     try {
-      const params = new URLSearchParams({ days: allTime ? "all" : "30" });
-      if (brand !== "all") params.set("brand", brand);
       // §T23: the pager pages the *view*, not the mixed feed. With a platform selected
       // this is that platform's own total (mercari -> 7,171 -> "Page X of 12"), which is
       // what makes "loaded / available" honest in a single-platform view.
-      if (platform !== "all") params.set("platform", platform);
+      //
+      // §T83: `q` rides the same query string as `brand`/`platform` (one helper, one shape,
+      // so the denominator and the rows cannot describe two different searches). It makes
+      // `total` the number of MATCHES, which is what turns "Page 1 of 12" into "Page 1 of 1".
+      const params = watchlistQueryParams(
+        searchQueryParams({ q, brand, platform, days: allTime ? "all" : "30" }),
+        // §T82: the same predicate as the rows, so `Page X of N` is the pager of the saved
+        // items (§T28) — and clearing the filter restores the ordinary denominator.
+        watchlistOnly
+      );
       const res = await fetch(`${API_BASE}/api/listings/count?${params.toString()}`);
       if (!res.ok) return;
-      const data: Partial<FeedWindowCount> = await res.json();
-      if (typeof data?.total === "number") setFeedTotal(data.total);
+      const body: Partial<FeedWindowCount> = await res.json();
+      // The counts are search-scoped server-side already; this only refuses to invent a
+      // number the server did not send (`total` absent keeps the previous denominator).
+      const data = searchWindowCount(body);
+      if (typeof data.total === "number") setFeedTotal(data.total);
       // §T28: `by_platform` / `all_total` ignore the `platform` param on purpose -- they
       // are the pills, which answer "how much exists per platform". Before this, a
       // platform view returned only that platform and the pill for every other platform
@@ -1641,6 +2192,8 @@ export default function App() {
       append?: boolean;
       pageSize?: number;
       platform?: PlatformType | "all";
+      /** §T83: the committed search term; defaults to the one the box has committed. */
+      q?: string;
     } = {}
   ) => {
     const page = Math.max(0, opts.page ?? 0);
@@ -1648,6 +2201,7 @@ export default function App() {
     const append = opts.append ?? false;
     const pageSize = opts.pageSize ?? feedPageSize;
     const platform = opts.platform ?? selectedPlatform;
+    const q = opts.q ?? searchCommitted;
     try {
       setBackendStatus(prev => ({ ...prev, checking: true }));
       setFeedLoading(true);
@@ -1656,18 +2210,35 @@ export default function App() {
       // union (page 2 is disjoint from page 1) and `days=all` reaches the 180-day
       // retention window. 600 stays the default page size, so the first paint is
       // unchanged; §T23 lets the user pick 1,200 / 2,000 instead.
-      const params = new URLSearchParams({
-        days: allTime ? "all" : "30",
-        limit: String(pageSize),
-        offset: String(page * pageSize),
-        per_platform_limit: "0",
-      });
-      if (brand !== "all") params.set("brand", brand);
+      //
       // §T23: the pill used to be a client-side filter over the 600 rows already in
       // memory (120 of them mercari), so a platform view could never see more than one
       // page of that platform. Ask the backend for the platform instead; the server
       // ranks rows per brand, so one brand cannot own the page either.
-      if (platform !== "all") params.set("platform", platform);
+      //
+      // §T83: `q` is the search. It is the SAME query string `/api/listings/count` reads
+      // (`searchQueryParams`), so the rows served and the pager's denominator are one
+      // filter, and a search inside a platform view searches that platform's rows.
+      const params = watchlistQueryParams(
+        searchQueryParams({
+          q,
+          brand,
+          platform,
+          days: allTime ? "all" : "30",
+          limit: pageSize,
+          offset: page * pageSize,
+          perPlatformLimit: 0,
+          // §T93 part 3: the ORDER BY is the server's, over the whole filtered window — not a
+          // re-sort of the page this request returns (which was the report: "it sorts within
+          // the shown listings page and not overall"). `brand-roundrobin` / `unseen-first`
+          // send nothing here: they are the server's own composition and a browser-local
+          // order respectively (see `sortOptions.ts`).
+          sort: requestSortKey(sortPref, platform),
+        }),
+        // §T82: the saved filter is a server predicate, so it reaches a saved item on any
+        // page — the defect the client-side `filteredListings` predicate could not fix.
+        watchlistOnly
+      );
       const res = await fetch(`${API_BASE}/api/listings?${params.toString()}`);
       if (res.ok) {
         const data = await res.json();
@@ -1719,8 +2290,12 @@ export default function App() {
           // (and an empty answer writes "[]", which invalidates the stale copy).
           setHasBackendSnapshot(true);
           setFeedPage(page);
+          // §T82: this page's rows are now the ones in hand, so it is also the moment the
+          // old browser key can be translated (it needs those rows) — and the moment the
+          // server's saved list can be re-read so a freshly saved row's star is lit.
+          void syncWatchlistFromBackend(mapped);
         }
-        await refreshFeedWindowCount(brand, allTime, platform);
+        await refreshFeedWindowCount(brand, allTime, platform, q);
       }
     } catch (err) {
       console.error("Sync error:", err);
@@ -1881,6 +2456,13 @@ export default function App() {
     // server-reported; `null` means "not answered yet", which suppresses the claim.
     windowAge: feedWindowAge,
     retentionDays,
+    // §T71 + §T93: the SAME count the FilterBar receives (`filteredListings.length`, passed
+    // below) and the SAME handler (`handleMarkAllSeen`). Both instances therefore render one
+    // number and call one function, and that number is exactly the set the handler writes —
+    // the rows on this page. It used to be `listings.length - seenIds.length` (the loaded
+    // window) while the handler wrote the page: "Mark 100 seen" for a page of 100.
+    pageCount: filteredListings.length,
+    onMarkAllSeen: handleMarkAllSeen,
   };
 
   return (
@@ -1888,24 +2470,57 @@ export default function App() {
       {/* Sticky App Header */}
       <header className="border-b border-[#1f2430] bg-[#11141b]/90 backdrop-blur-md">
         <div className="w-full px-2.5 sm:px-4 h-16 sm:h-20 flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-slate-800 to-slate-950 border border-slate-700/80 flex items-center justify-center font-serif text-lg font-bold tracking-widest text-slate-100 shadow-md">
-              JDF
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="font-serif text-lg md:text-xl font-bold tracking-wider text-slate-100">
-                  JAPANESE DESIGNER TRACKER
-                </h1>
-                <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono font-medium tracking-wide">
-                  Unified Multi-Platform
+          {/* Title block = the way home (§T79).
+              The JDF tile, the app name, the "Unified Multi-Platform" badge and the one-line
+              blurb used to be plain markup, so from any of the non-feed views the only route
+              back to the feed was the burger menu. They are now ONE hit target: a real
+              `<button type="button">`, which is focusable and activates on Enter/Space without
+              any key handler of its own, and which calls the SAME `goToDestination()` the menu
+              entries call — so `selectedTab` moves to `DEFAULT_DESTINATION` and the menu's
+              "current" tag follows, because both read that one piece of state.
+
+              The `<h1>` wraps the button rather than the other way round: `h1` is where a page
+              keeps its one heading, and a button is valid phrasing content inside it, while a
+              heading inside a button is not. The heading's box and the button's box are the
+              same box, so the tile + title + badge remain one target and no other element in
+              the header moved. Every child is a `<span>` (no nested button, no nested link),
+              and the button's `aria-label` names the destination instead of letting a screen
+              reader announce the title text as a destination-less blob.
+
+              The `h1` carries its own `aria-label` for the same reason: the heading's computed
+              name would otherwise come from the button inside it, so a screen reader walking the
+              heading outline would hear "Go to the listings feed" where the page's title belongs.
+              Headings may be named, so the outline keeps saying "Japanese Designer Tracker". */}
+          <h1 className="m-0 min-w-0" aria-label="Japanese Designer Tracker">
+            <button
+              type="button"
+              id="btn-header-home"
+              onClick={() => goToDestination(DEFAULT_DESTINATION)}
+              aria-label="Go to the listings feed"
+              title="Go to the listings feed"
+              className="group -m-1 p-1 rounded-xl flex items-center gap-4 text-left bg-transparent cursor-pointer transition-colors hover:bg-[#181e2b] focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80 focus-visible:ring-offset-2 focus-visible:ring-offset-[#11141b]"
+            >
+              <span
+                aria-hidden="true"
+                className="w-11 h-11 shrink-0 rounded-xl bg-gradient-to-br from-slate-800 to-slate-950 border border-slate-700/80 group-hover:border-emerald-500/40 flex items-center justify-center font-serif text-lg font-bold tracking-widest text-slate-100 shadow-md transition-colors"
+              >
+                JDF
+              </span>
+              <span className="min-w-0">
+                <span className="flex items-center gap-2">
+                  <span className="font-serif text-lg md:text-xl font-bold tracking-wider text-slate-100">
+                    JAPANESE DESIGNER TRACKER
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono font-medium tracking-wide">
+                    Unified Multi-Platform
+                  </span>
                 </span>
-              </div>
-              <p className="text-xs text-slate-400">
-                Picture, Price, Direct Link & Date Added across Mercari, Rakuten & Consignment
-              </p>
-            </div>
-          </div>
+                <span className="block text-xs text-slate-400">
+                  Picture, Price, Direct Link & Date Added across Mercari, Rakuten & Consignment
+                </span>
+              </span>
+            </button>
+          </h1>
 
           {/* Header actions (§T51).
               The pink box this card removed held three unrelated controls in one
@@ -1997,6 +2612,11 @@ export default function App() {
               {MASTER_CATALOG.length}
             </span>
           )}
+          {/* §T74 intentionally shows no count here. The Brands page's own summary
+              line states "N brands in the catalogue" from the *server's* catalogue,
+              and a second, differently-sourced number in the header would be the
+              kind of duplicate claim §T68 removed. The catalogue tab's pill above
+              counts the bundled `MASTER_CATALOG`, which is a different thing. */}
         </div>
       </div>
 
@@ -2033,18 +2653,26 @@ export default function App() {
               totalListings={listings.length}
               newCount={newTodayCount}
               priceDropCount={priceDropsCount}
-              lastPulledAt={lastPulledAt}
+              lastPull={lastPull}
               exchangeRate={exchangeRate}
             />
 
             {/* Filter & Search Bar */}
             <FilterBar
+              // §T83: the box is controlled by `searchTerm` and the feed by `searchCommitted` —
+              // the debounce state is the only reason the two differ, so `searchBasis`
+              // tells FilterBar which one to spell out in the results line.
               searchTerm={searchTerm}
-              onSearchChange={setSearchTerm}
+              onSearchChange={handleSearchChange}
+              searchBasis={normaliseSearchTerm(searchCommitted) ?? undefined}
               selectedPlatform={selectedPlatform}
               onSelectPlatform={setSelectedPlatform}
               selectedBrand={selectedBrand}
               onSelectBrand={setSelectedBrand}
+              // §T86: the brand options are the server's rows (read above, refetched on a view
+              // change and after a Brands-page write) — never the compiled `MASTER_CATALOG`.
+              brandRows={brandSource.rows}
+              brandSource={brandSource}
               selectedCategories={selectedCategories}
               onSelectCategories={setSelectedCategories}
               availableCategories={availableCategories}
@@ -2070,6 +2698,11 @@ export default function App() {
               soldFilter={soldFilter}
               onToggleSoldFilter={toggleSoldFilterPref}
               soldCount={soldCount}
+              // §T93 part 2: the Mark-all-seen count IS the rows on this page -- exactly the set
+              // `handleMarkAllSeen()` writes -- so the label's number and its words agree with the
+              // grid. The 'Hide Seen' chip keeps its own count of the LOADED rows, which is what
+              // 'Hide Seen' would hide.
+              pageCount={filteredListings.length}
               unseenCount={listings.filter(it => !seenIds.includes(it.id)).length}
               seenCount={seenIds.length}
               onMarkAllAsViewed={handleMarkAllSeen}
@@ -2104,10 +2737,10 @@ export default function App() {
                 not a cap on reachable listings (§T17, page size + platform scoping §T23). */}
             <FeedPager id="feed-pager" className="mb-4" pager={feedPagerProps} pageSizeSelectId="select-feed-page-size" />
 
-            {/* §T52: the window's count and the grid disagree. The pill is honest (the
-                rows exist) but they are filed under a spelling the catalogue does not
-                list, so this view drops them. Say it, instead of leaving "number shown,
-                no listings" to be diagnosed from scratch again. */}
+            {/* §T52 introduced this because the pill counted rows the grid dropped. §T70 fixed
+                the cause (a spelling-insensitive, umbrella-aware brand filter), so what is left
+                is paging: the window holds more rows than this page. The wording says that,
+                because claiming otherwise would explain a true number with a false reason. */}
             {unlistedByBrandWindow > 0 && (
               <div
                 id="brand-window-gap"
@@ -2115,11 +2748,10 @@ export default function App() {
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  {unlistedByBrandWindow.toLocaleString()} listing
-                  {unlistedByBrandWindow === 1 ? " is" : "s are"} counted for{" "}
-                  <strong>{selectedBrand}</strong> but filed under a store's own spelling of the
-                  brand, so they are not shown here. New scans file the catalogue spelling; the
-                  stored rows are a separate backfill (§T52).
+                  {unlistedByBrandWindow.toLocaleString()} more listing
+                  {unlistedByBrandWindow === 1 ? " is" : "s are"} in this{" "}
+                  <strong>{selectedBrand}</strong> window but on another page. Every spelling of the
+                  brand counts here; use the pager to reach the rest.
                 </span>
               </div>
             )}
@@ -2226,10 +2858,21 @@ export default function App() {
                     New Arrivals (24h)
                   </span>
                 )}
+                {/* §T82: the chip says WHAT the filter is doing, not just that it is on — and
+                    the sentence beside it states the count, the re-check cadence and the
+                    removal rule (`watchlistStatusLine()`), because "saved listings are
+                    checked regularly" is a promise the user cannot otherwise see. */}
                 {watchlistOnly && (
-                  <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-500/40 text-amber-300">
-                    Watchlist Only
-                  </span>
+                  <>
+                    <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-500/40 text-amber-300">
+                      Saved Watchlist ({watchlist.length})
+                    </span>
+                    {watchlistStatusLine(watchlist.length, watchlistInfo.rescanHours, watchlistInfo.removalMisses) && (
+                      <span id="watchlist-status" className="text-slate-400">
+                        {watchlistStatusLine(watchlist.length, watchlistInfo.rescanHours, watchlistInfo.removalMisses)}
+                      </span>
+                    )}
+                  </>
                 )}
                 {searchTerm && (
                   <span className="px-2 py-0.5 rounded bg-[#1b2230] border border-[#2b354c] text-slate-200">
@@ -2252,7 +2895,11 @@ export default function App() {
                     setHideNoCondition(true);
                     // §T54: "Reset all" restores the DEFAULT, which is showing sold rows.
                     setSoldFilter(DEFAULT_SOLD_FILTER);
-                    setSearchTerm("");
+                    // §T83: the search is a server-side filter now, so resetting it means
+                    // committing the clear — `setSearchTerm("")` alone would leave the feed
+                    // answering a `q` no longer shown in the box.
+                    setSearchTerm(clearSearch());
+                    commitSearch(clearSearch());
                   }}
                   className="text-blue-400 hover:text-blue-300 underline ml-2 cursor-pointer"
                 >
@@ -2269,8 +2916,16 @@ export default function App() {
                 </div>
                 <h3 className="text-base font-semibold text-slate-200 mb-1">No matching listings found</h3>
                 <p className="text-xs text-slate-400 max-w-md mx-auto mb-4">
-                  {hideViewed && seenIds.length > 0
+                  {/* §T82: with the saved filter on, an empty grid means "nothing is saved
+                      (yet)" — not "adjust your search". The old client-side predicate made
+                      this state indistinguishable from a broken filter, which is exactly how
+                      the report read. */}
+                  {watchlistOnly && watchlist.length === 0
+                    ? watchlistEmptyMessage()
+                    : hideViewed && seenIds.length > 0
                     ? `You have hidden ${seenIds.length} seen items. Turn off "Hide Seen" to view them again.`
+                    : watchlistOnly
+                    ? "None of your saved listings match the other filters. Clear a filter above, or press Saved Watchlist again to leave the saved view."
                     : "Try adjusting your search keyword, platform filter, or clearing the price drop toggle."}
                 </p>
                 <button
@@ -2287,7 +2942,9 @@ export default function App() {
                     setHideViewed(false);
                     setHideNoCondition(true);
                     setSoldFilter(DEFAULT_SOLD_FILTER);
-                    setSearchTerm("");
+                    // §T83: clearing the search here must reach the server too.
+                    setSearchTerm(clearSearch());
+                    commitSearch(clearSearch());
                   }}
                   className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
                 >
@@ -2337,7 +2994,7 @@ export default function App() {
                         item={item}
                         currency={currency}
                         exchangeRate={exchangeRate}
-                        isWatchlisted={watchlist.includes(item.id)}
+                        isWatchlisted={isWatchlisted(item, watchlist)}
                         onToggleWatchlist={handleToggleWatchlist}
                         onOpenDetail={(it) => {
                           setSelectedItemForDetail(it);
@@ -2361,7 +3018,7 @@ export default function App() {
                         item={item}
                         currency={currency}
                         exchangeRate={exchangeRate}
-                        isWatchlisted={watchlist.includes(item.id)}
+                        isWatchlisted={isWatchlisted(item, watchlist)}
                         onToggleWatchlist={handleToggleWatchlist}
                         onOpenDetail={(it) => {
                           setSelectedItemForDetail(it);
@@ -2721,6 +3378,15 @@ export default function App() {
         {selectedTab === "notifier" && <NotifierPanel />}
 
         {/* ========================================================================= */}
+        {/* VIEW: BRANDS (§T74) — the catalogue as a table the user owns. The list,   */}
+        {/* the add form with the live per-platform URL preview, and a delete that    */}
+        {/* states its counts. Editing and per-platform overrides are §T75.           */}
+        {/* ========================================================================= */}
+        {/* §T86: the page tells the feed's brand dropdown when it has written a brand, so the
+                new one is in the menu without an app reload (acceptance c). */}
+        {selectedTab === "brands" && <BrandsPage onBrandsChanged={handleBrandsChanged} />}
+
+        {/* ========================================================================= */}
         {/* VIEW: OPTIONS (§T51) — the pink box's diagnostics given their own page.    */}
         {/* Backend status and Local Venv Setup were header buttons, on screen and    */}
         {/* competing with the feed for attention, for information a user checks     */}
@@ -2750,6 +3416,11 @@ export default function App() {
                 now resolved at call time, so it takes effect at the next prune without a
                 restart. The card says that in words, per field. */}
             <RetentionSettings />
+
+            {/* §T78: how often the daemon sweeps. It used to be a hardcoded 09:00 once a
+                day while the feed honestly said "1d ago"; the two dials are the cheap
+                sweep and the full resweep, separately, and saving one is live. */}
+            <ScanScheduleSettings />
 
             <div className="p-5 rounded-xl bg-[#141824] border border-[#232a3b] space-y-3">
               <h3 className="text-xs font-bold text-slate-300 uppercase tracking-wider font-mono">
@@ -3093,7 +3764,7 @@ export default function App() {
         item={selectedItemForDetail}
         currency={currency}
         exchangeRate={exchangeRate}
-        isWatchlisted={selectedItemForDetail ? watchlist.includes(selectedItemForDetail.id) : false}
+        isWatchlisted={selectedItemForDetail ? isWatchlisted(selectedItemForDetail, watchlist) : false}
         onToggleWatchlist={handleToggleWatchlist}
         isSeen={selectedItemForDetail ? seenIds.includes(selectedItemForDetail.id) : false}
         onToggleSeen={handleToggleSeen}

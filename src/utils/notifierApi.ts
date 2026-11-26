@@ -10,6 +10,13 @@
 import { NotifierRule, NotifierSettingsPayload, NotifierTestResult } from '../types';
 import { apiUrl } from './apiBase';
 import { BrandCatalogueRow } from './brandPicker';
+// §T86: the feed's brand dropdown reads `GET /api/brands`, so the client's type for that route
+// lives with the dropdown's rules rather than being restated here.
+import { BrandDropdownRow } from './brandDropdown';
+import { BrandPreview, BrandRow, BrandScanStart, BrandUpdate, DeleteImpact } from './brandsPage';
+// §T82: the saved-listings payload type lives with its own rules (`watchlist.ts`), the same
+// way the brand dropdown's row type does — this client only moves it.
+import type { WatchlistPayload } from './watchlist';
 import {
   NotifierDraft,
   TestRequest,
@@ -106,4 +113,162 @@ export const notifierApi = {
   /** `GET /api/notifier/log?limit=…` (§T18). */
   getLog: (limit = 50, signal?: AbortSignal) =>
     call<unknown>(`/api/notifier/log?limit=${encodeURIComponent(String(limit))}`, { signal }),
+
+  /* -------------------------------------------------------------------------
+   * The brand catalogue as a table the user owns (§T73's API, §T74's page)
+   *
+   * These live here rather than in a second module for the reason this file's
+   * header gives: `apiUrl()` reads `import.meta.env`, so anything that fetches
+   * has to be separable from the pure logic. One `call()` helper, one base URL —
+   * a second fetch helper is how two clients end up disagreeing about credentials,
+   * error shapes or the dev/Docker base.
+   * -----------------------------------------------------------------------*/
+
+  /**
+   * `GET /api/brands` (§T73) — the catalogue list, each row with both counts.
+   *
+   * `active_only=false` on purpose, matching `getBrands()` above: the Brands page
+   * is a *management* surface, so a retired brand has to be visible and
+   * deletable. Hiding it would make "remove this brand" impossible for exactly
+   * the rows a user most wants gone.
+   */
+  listBrands: (signal?: AbortSignal) =>
+    call<BrandRow[]>('/api/brands?active_only=false', { signal }),
+
+  /**
+   * `GET /api/brands` — the FEED's brand dropdown (TASKS.md §T86).
+   *
+   * Deliberately the default (`active_only=true`), unlike `listBrands()` above: the feed
+   * offers what can be picked, and a retired brand is not one of them. It is a separate entry
+   * rather than a parameter on `listBrands()` because the two have different questions — "what
+   * can I manage" versus "what can I filter by" — and a single call with a flag would invite
+   * one caller to get the other's answer.
+   *
+   * The same `call()` helper and the same base URL as everything in this file: a second fetch
+   * client is how two clients end up disagreeing about error shapes.
+   */
+  listActiveBrands: (signal?: AbortSignal) =>
+    call<BrandDropdownRow[]>('/api/brands', { signal }),
+
+  /**
+   * `GET /api/watchlist` (§T82) — the saved items, server-side and keyed by `item_key`.
+   *
+   * The one read the feed's star and the "Saved Watchlist" filter share. `ApiAnswer`'s
+   * `status`/`networkError` are what let a caller apply §T22 (an empty successful answer is
+   * authoritative; a failure is not) without inspecting the payload for truthiness.
+   */
+  getWatchlist: (signal?: AbortSignal) =>
+    call<WatchlistPayload>('/api/watchlist', { signal }),
+
+  /**
+   * `POST /api/watchlist/{item_key}/toggle` — save / unsave in one round trip.
+   *
+   * The key travels in the path: a Mercari key is `mercari:<id>`, whose `:` is a legal path
+   * segment, so it needs no encoding beyond `encodeURIComponent`'s (which leaves `:` alone).
+   */
+  toggleWatchlist: (itemKey: string) =>
+    call<{ status: 'saved' | 'removed'; item_key: string; saved: boolean }>(
+      `/api/watchlist/${encodeURIComponent(itemKey)}/toggle`,
+      { method: 'POST' }
+    ),
+
+  /**
+   * `POST /api/watchlist/migrate` — move the old localStorage row ids to `item_key`s, once.
+   *
+   * The body is `{ids, mapped}`; the answer's `clear_local_key` is the server's verdict on
+   * whether **every** write landed, which is the only condition under which the client
+   * deletes the old key (§T22's versioned-cache rule).
+   */
+  migrateWatchlist: (body: { ids: string[]; mapped: Record<string, string> }) =>
+    call<{
+      migrated: number;
+      migrated_keys: string[];
+      already: string[];
+      unmapped: string[];
+      clear_local_key: boolean;
+      error: string;
+      server_items: number;
+    }>('/api/watchlist/migrate', { method: 'POST', body }),
+
+  /**
+   * `POST /api/brands/preview` (§T74) — the per-platform URLs a draft WOULD write.
+   *
+   * Read-only. This is the route that lets the add form show the derived URL for
+   * a brand that does not exist yet without re-implementing the derivation —
+   * §T73's acceptance (c) is why that matters.
+   */
+  previewBrand: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    call<BrandPreview>('/api/brands/preview', { method: 'POST', body, signal }),
+
+  /**
+   * `POST /api/brands` (§T73) — create, derive and write the platform targets.
+   *
+   * `force` travels **in the body** and is read exactly as `api_create_brand()`
+   * reads it, so the form has one code path for "save anyway" rather than two
+   * spellings of the same intent (the route also accepts `?force=true`).
+   *
+   * A 400 here is not an exception: it carries `keyword_review` and `error`,
+   * which is what the form renders inline. So the caller inspects `status`.
+   */
+  createBrand: (body: Record<string, unknown>) =>
+    call<BrandPreview & { error?: string; id?: number }>('/api/brands', {
+      method: 'POST',
+      body,
+    }),
+
+  /**
+   * `PATCH /api/brands/{id}` (§T73, driven by §T75's edit form) — edit in place.
+   *
+   * The answer names what moved: `fields` (old -> new, per text field) and `targets`
+   * (`added` / `unchanged` / `removed` / `failed`, plus `rows`, one per platform). That is
+   * the whole reason the edit form sends the *form's* fields rather than a diff — the API
+   * compares old and new itself and reports the difference, so the summary cannot disagree
+   * with what was written.
+   *
+   * Same body shape `createBrand()` sends, `overrides` included, and the same `call()`
+   * helper: one client, one base URL, one error shape.
+   */
+  updateBrand: (id: number, body: Record<string, unknown>) =>
+    call<BrandUpdate & { error?: string }>(
+      `/api/brands/${encodeURIComponent(String(id))}`,
+      { method: 'PATCH', body }
+    ),
+
+  /**
+   * `POST /api/brands/{id}/scan` (§T85) — pull exactly this brand's targets, now.
+   *
+   * The answer is not an exception on any of the interesting statuses, deliberately: a
+   * 409 `busy` ("a scan is already running") and a 409 `skipped` (nothing scannable) are
+   * outcomes the row must render as words, and a 202 is a start — not a finish. So the
+   * caller inspects `status`, exactly as `createBrand()`'s 400 does. The scan's result
+   * arrives later on the brand row (`pull_state` / `pull_message`), which is why this
+   * returns rather than waits.
+   */
+  scanBrand: (id: number, signal?: AbortSignal) =>
+    call<BrandScanStart & { error?: string; status?: string; message?: string }>(
+      `/api/brands/${encodeURIComponent(String(id))}/scan`,
+      { method: 'POST', signal }
+    ),
+
+  /**
+   * `DELETE /api/brands/{id}` (§T73) — with `dry_run` on to *read* the counts.
+   *
+   * The same route answers both questions, deliberately: `?dry_run=true` returns
+   * the numbers `brand_deletion_impact()` computed before any write, so the
+   * confirmation dialog and the delete it confirms cannot report different
+   * figures. `delete_listings` is always sent explicitly — an omitted query
+   * parameter would fall back to the server default, and this page must state the
+   * value it means rather than inherit one.
+   */
+  deleteBrand: (
+    id: number,
+    opts: { deleteListings?: boolean; dryRun?: boolean } = {}
+  ) =>
+    call<DeleteImpact & { error?: string }>(
+      `/api/brands/${encodeURIComponent(String(id))}` +
+        `?delete_targets=true` +
+        `&delete_listings=${opts.deleteListings ? 'true' : 'false'}` +
+        `${opts.dryRun ? '&dry_run=true' : ''}`,
+      { method: 'DELETE' }
+    ),
 };

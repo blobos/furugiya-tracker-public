@@ -412,14 +412,14 @@ const MASKED_SETTINGS: NotifierSettingsPayload = {
       id: 9,
       trigger: 'price_drop',
       payload: {
-        headline: '🚨 [PRICE DROP] [MERCARI] mybrand: Tee — ~~¥24,000~~ ➔ ¥18,900',
+        headline: '🚨 [PRICE DROP] [MERCARI] anchorline: Tee — ~~¥24,000~~ ➔ ¥18,900',
         price_str: '~~¥24,000~~ ➔ ¥18,900',
-        brand_name: 'mybrand',
+        brand_name: 'anchorline',
         title: 'Tee',
         platform: 'mercari',
         item_url: 'https://example.com/x',
       },
-      brand_name: 'mybrand',
+      brand_name: 'anchorline',
       title: 'Tee',
       platform: 'mercari',
       item_url: 'https://example.com/x',
@@ -475,9 +475,9 @@ const MASKED_SETTINGS: NotifierSettingsPayload = {
 /*
  * The defect: `KnobInput` rebuilt the controlled input's `value` from the array on every
  * render (`value.map(String).join(', ')`) while its `onChange` split and filtered that
- * array on every keystroke. Typing `mybrand,` produced `["mybrand", ""]`, `filter(Boolean)`
- * dropped the empty entry, the array became `["mybrand"]`, and the field re-rendered as
- * `mybrand` — the comma was destroyed by the keystroke that typed it, so a second brand
+ * array on every keystroke. Typing `anchorline,` produced `["anchorline", ""]`, `filter(Boolean)`
+ * dropped the empty entry, the array became `["anchorline"]`, and the field re-rendered as
+ * `anchorline` — the comma was destroyed by the keystroke that typed it, so a second brand
  * could never be entered at all.
  *
  * The fix is the §T21 `ColumnCountInput` pattern: the input renders a local **draft
@@ -487,47 +487,47 @@ const MASKED_SETTINGS: NotifierSettingsPayload = {
  * §T48 card.
  */
 {
-  equal('a typed comma survives as a draft', draftFromListItems(['mybrand']) + ',', 'mybrand,');
+  equal('a typed comma survives as a draft', draftFromListItems(['anchorline']) + ',', 'anchorline,');
   // The empty tail is dropped at commit time, never at the keystroke — that is the fix.
-  equal('a trailing comma is committable, not a lost entry', listItemsFromDraft('mybrand,'), ['mybrand']);
+  equal('a trailing comma is committable, not a lost entry', listItemsFromDraft('anchorline,'), ['anchorline']);
   equal(
     'two brands separated by a typed comma commit as two entries',
-    listItemsFromDraft('mybrand, label a'),
-    ['mybrand', 'label a']
+    listItemsFromDraft('anchorline, bellwether'),
+    ['anchorline', 'bellwether']
   );
   equal(
-    'the draft->array->draft round trip keeps "mybrand, label a" as two entries',
-    draftFromListItems(listItemsFromDraft('mybrand, label a')),
-    'mybrand, label a'
+    'the draft->array->draft round trip keeps "anchorline, bellwether" as two entries',
+    draftFromListItems(listItemsFromDraft('anchorline, bellwether')),
+    'anchorline, bellwether'
   );
   equal(
     'the round trip is stable for the reported input',
-    draftFromListItems(listItemsFromDraft('mybrand, label a, label c')),
-    'mybrand, label a, label c'
+    draftFromListItems(listItemsFromDraft('anchorline, bellwether, coralfield')),
+    'anchorline, bellwether, coralfield'
   );
   equal(
     'pasting a newline-separated list (the help text promises it) also splits',
-    listItemsFromDraft('mybrand\nlabel a'),
-    ['mybrand', 'label a']
+    listItemsFromDraft('anchorline\nbellwether'),
+    ['anchorline', 'bellwether']
   );
-  equal('retypographer de-dupes the same brand spelled twice', listItemsFromDraft('mybrand, Mybrand'), ['mybrand']);
+  equal('retypographer de-dupes the same brand spelled twice', listItemsFromDraft('anchorline, Anchorline'), ['anchorline']);
   equal('whitespace-only entries are dropped', listItemsFromDraft(' , , '), []);
   equal(
     'a string value (the shape a hand-written curl may store) seeds the draft as typed',
-    draftFromListItems('mybrand, label a'),
-    'mybrand, label a'
+    draftFromListItems('anchorline, bellwether'),
+    'anchorline, bellwether'
   );
   equal('an empty list seeds an empty draft, not "undefined"', draftFromListItems([]), '');
   equal('a missing knob seeds an empty draft', draftFromListItems(undefined), '');
   equal(
     'a round trip through a Refresh (array -> draft) keeps every entry',
-    draftFromListItems(['mybrand', 'label a', 'label c']),
-    'mybrand, label a, label c'
+    draftFromListItems(['anchorline', 'bellwether', 'coralfield']),
+    'anchorline, bellwether, coralfield'
   );
   equal(
     'the payload a committed list knob posts is still an array',
-    listItemsFromDraft('mybrand, label a'),
-    ['mybrand', 'label a']
+    listItemsFromDraft('anchorline, bellwether'),
+    ['anchorline', 'bellwether']
   );
 
   // The matrix's save body: an ordinary save must not grow a new field, and only a

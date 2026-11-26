@@ -20,11 +20,20 @@ import {
   type BrandInterleavable,
   type ListedSortable,
 } from "./interleave";
-import { SORT_OPTIONS, SORT_KEYS, sortOption, toFeedSortKey } from "./sortOptions";
+import {
+  SERVER_SORT_KEYS,
+  SORT_OPTIONS,
+  SORT_KEYS,
+  isClientSortKey,
+  requestSortKey,
+  serverSortKey,
+  sortOption,
+  toFeedSortKey,
+} from "./sortOptions";
 
 type Row = BrandInterleavable & { key: string };
 
-/** `row("Example House", 5)` -> first seen 5 seconds before a fixed epoch. */
+/** `row("Yohji Yamamoto", 5)` -> first seen 5 seconds before a fixed epoch. */
 const row = (brandName: string, secondsAgo: number): Row => ({
   key: `${brandName}#${secondsAgo}`,
   brandName,
@@ -52,7 +61,7 @@ const equal = (label: string, actual: unknown, expected: unknown) => {
 // ---------------------------------------------------------------------------
 
 equal("empty input stays empty", interleaveByBrand([] as Row[]), []);
-equal("one row is returned as-is", keys(interleaveByBrand([row("Mybrand", 10)])), ["Mybrand#10"]);
+equal("one row is returned as-is", keys(interleaveByBrand([row("Anchorline", 10)])), ["Anchorline#10"]);
 
 {
   const input = [row("A", 3), row("B", 2)];
@@ -113,8 +122,8 @@ equal("one row is returned as-is", keys(interleaveByBrand([row("Mybrand", 10)]))
 {
   // Case/whitespace variants and a missing brand are two buckets, not four.
   const input = [
-    { key: "1", brandName: "Mybrand", firstSeenAt: "2026-10-20T05:00:00.000Z" },
-    { key: "2", brandName: " mybrand ", firstSeenAt: "2026-10-20T04:00:00.000Z" },
+    { key: "1", brandName: "Anchorline", firstSeenAt: "2026-10-20T05:00:00.000Z" },
+    { key: "2", brandName: " anchorline ", firstSeenAt: "2026-10-20T04:00:00.000Z" },
     { key: "3", brandName: "", firstSeenAt: "2026-10-20T03:00:00.000Z" },
     { key: "4", brandName: undefined, firstSeenAt: "2026-10-20T02:00:00.000Z" },
   ];
@@ -139,18 +148,18 @@ equal("one row is returned as-is", keys(interleaveByBrand([row("Mybrand", 10)]))
   // The shape that produced the report: Yohji 100 rows, VW MAN 20, one scan batch.
   // Yohji's rows are the most recent (100-199 s ago), VW MAN's follow (900+ s ago).
   const input: Row[] = [];
-  for (let i = 0; i < 100; i++) input.push(row("Example House", 100 + i));
-  for (let i = 0; i < 20; i++) input.push(row("Example House Man", 900 + i));
+  for (let i = 0; i < 100; i++) input.push(row("Yohji Yamamoto", 100 + i));
+  for (let i = 0; i < 20; i++) input.push(row("Vivienne Westwood MAN", 900 + i));
   const out = interleaveByBrand(input);
 
   equal("every row is kept (a reordering is never a filter)", out.length, input.length);
   equal("reordering cannot change who is on the page", topBrandCount(out), topBrandCount(input));
   equal(
     "the first 40 rows alternate between the two brands",
-    out.slice(0, 40).filter(item => item.brandName === "Example House").length,
+    out.slice(0, 40).filter(item => item.brandName === "Yohji Yamamoto").length,
     20
   );
-  equal("the top row stays the newest brand's newest row", out[0].brandName, "Example House");
+  equal("the top row stays the newest brand's newest row", out[0].brandName, "Yohji Yamamoto");
 }
 
 {
@@ -365,6 +374,101 @@ const listedKeys = (items: (Row & ListedSortable)[]): string[] => items.map(item
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// §T70: one brand house is one queue, however the stores spelled it
+// ---------------------------------------------------------------------------
+{
+  // Four rows, one house, three stored spellings — the spellings measured on 2026-11-17.
+  // Keyed by raw spelling these were three queues ranked against Anchorline's one, so a single
+  // house took three slots of every round and filled the page with itself.
+  const rows = [
+    { id: 'a', brandName: 'commedesgarcons', firstSeenAt: '2026-11-17T10:00:00Z' },
+    { id: 'b', brandName: 'コムデギャルソン', firstSeenAt: '2026-11-17T09:00:00Z' },
+    { id: 'c', brandName: 'Anchorline', firstSeenAt: '2026-11-17T08:00:00Z' },
+    { id: 'd', brandName: 'Comme des Garçons (Multi)', firstSeenAt: '2026-11-17T07:00:00Z' },
+  ];
+  const asHouse = (item: { id: string; brandName?: string }) =>
+    item.brandName === 'Anchorline' ? 'Anchorline' : 'Comme des Garçons (Multi)';
+
+  // Keyed by house: Anchorline's only row sits beside the house's newest row, and the house's
+  // older rows follow as one queue.
+  equal(
+    'a house is one queue, so another brand reaches round 1',
+    interleaveByBrand(rows, asHouse).map((row) => row.id),
+    ['a', 'c', 'b', 'd']
+  );
+  // The pre-§T70 behaviour, kept as the *contrast* rather than a wish.
+  equal(
+    'without the key, three spellings of one house are three queues',
+    interleaveByBrand(rows).map((row) => row.id),
+    ['a', 'b', 'c', 'd']
+  );
+  equal(
+    'the key is therefore not a no-op',
+    interleaveByBrand(rows, asHouse).map((row) => row.id).join() !==
+      interleaveByBrand(rows).map((row) => row.id).join(),
+    true
+  );
+  equal(
+    'every row is kept exactly once, either way',
+    [
+      interleaveByBrand(rows, asHouse).map((row) => row.id).sort(),
+      interleaveByBrand(rows).map((row) => row.id).sort(),
+    ],
+    [
+      ['a', 'b', 'c', 'd'],
+      ['a', 'b', 'c', 'd'],
+    ]
+  );
+  equal(
+    'a key that returns blank still groups instead of dropping rows',
+    interleaveByBrand(
+      [
+        { id: 'x', brandName: 'x' },
+        { id: 'y', brandName: 'y' },
+      ],
+      () => '  '
+    ).length,
+    2
+  );
+}
+// ---------------------------------------------------------------------------
+// §T93 part 3: which sort modes the SERVER answers, and which stay client-side
+// ---------------------------------------------------------------------------
+
+equal("the four global orders are the server's", SERVER_SORT_KEYS, [
+  "date-desc",
+  "price-asc",
+  "price-desc",
+  "listed-desc",
+]);
+equal("a server mode sends its own key", serverSortKey("price-asc"), "price-asc");
+equal("brand-roundrobin sends nothing (it is the server's composition)", serverSortKey("brand-roundrobin"), null);
+equal("unseen-first sends nothing (the server has no seen set)", serverSortKey("unseen-first"), null);
+equal("unseen-first is the one client-side order", isClientSortKey("unseen-first"), true);
+check(
+  "no other mode is client-side",
+  SORT_KEYS.filter((key) => key !== "unseen-first").every((key) => !isClientSortKey(key)),
+  SORT_KEYS.join(",")
+);
+// Every offered mode is answered *somewhere*: by the server's ORDER BY, by its own page
+// composition (`brand-roundrobin` — no `sort` is sent), or by the one browser-local order.
+check(
+  "every offered mode is answered, by the server or by the client",
+  SORT_KEYS.every(
+    (key) => serverSortKey(key) !== null || key === "brand-roundrobin" || isClientSortKey(key)
+  ),
+  SORT_KEYS.join(",")
+);
+check("the dead discount mode is gone from the menu", !SORT_KEYS.includes("discount-desc" as never));
+
+// The per-view default App applies: a platform view is the round-robin, the mixed feed date-desc.
+equal("no choice, mixed view -> date-desc is requested", requestSortKey(null, "all"), "date-desc");
+equal("no choice, platform view -> nothing requested (round-robin)", requestSortKey(null, "mercari"), null);
+equal("an explicit price order is requested on any view", requestSortKey("price-asc", "mercari"), "price-asc");
+equal("an explicit round-robin still requests nothing", requestSortKey("brand-roundrobin", "all"), null);
+equal("an explicit unseen-first still requests nothing", requestSortKey("unseen-first", "all"), null);
 
 if (failures.length > 0) {
   console.error(`\ninterleave: ${failures.length} of ${checks} checks FAILED`);

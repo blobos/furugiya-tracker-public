@@ -10,7 +10,7 @@
     "clean": "rm -rf dist server.js",
     "check": "npm run lint && npm run test:utils",
     "lint": "tsc --noEmit",
-    "test:utils": "tsx src/utils/interleave.test.ts && tsx src/utils/scanStatus.test.ts && tsx src/utils/notifier.test.ts && tsx src/utils/brandPicker.test.ts && tsx src/utils/columns.test.ts && tsx src/utils/navigation.test.ts && tsx src/utils/productCategories.test.ts && tsx src/utils/exchangeRate.test.ts && tsx src/utils/soldState.test.ts && tsx src/utils/fxFreshness.test.ts && tsx src/utils/feedWindowAge.test.ts && tsx src/utils/retentionSettings.test.ts"
+    "test:utils": "tsx src/utils/interleave.test.ts && tsx src/utils/scanStatus.test.ts && tsx src/utils/notifier.test.ts && tsx src/utils/brandPicker.test.ts && tsx src/utils/brandMatch.test.ts && tsx src/utils/columns.test.ts && tsx src/utils/navigation.test.ts && tsx src/utils/productCategories.test.ts && tsx src/utils/exchangeRate.test.ts && tsx src/utils/soldState.test.ts && tsx src/utils/fxFreshness.test.ts && tsx src/utils/feedWindowAge.test.ts && tsx src/utils/retentionSettings.test.ts && tsx src/utils/scanSettings.test.ts && tsx src/utils/lastPull.test.ts && tsx src/utils/catalogSearch.test.ts && tsx src/utils/brandsPage.test.ts && tsx src/utils/seenAction.test.ts && tsx src/utils/scanRequest.test.ts && tsx src/utils/feedSearch.test.ts && tsx src/utils/toolbarLayout.test.ts && tsx src/utils/brandDropdown.test.ts && tsx src/utils/watchlist.test.ts && tsx src/utils/notifierHealth.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.14",

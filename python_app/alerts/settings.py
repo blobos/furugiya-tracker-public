@@ -160,10 +160,86 @@ def is_enabled(channel: str) -> bool:
     return bool(resolve(channel)["enabled"])
 
 
+def health_for(channel: str, resolved: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Is this channel *live*, *off*, or **ON but unable to send**? (§T95)
+
+    The state this exists for was measured on the live DB on 2026-11-25:
+    ``notifier.discord.enabled = '1'`` with an empty webhook, ``notifier.telegram.chat_id
+    = ''`` beside ``notifier.telegram.enabled = '0'`` — three channels, three different
+    states, one of them switched on with a required field missing, and **nothing anywhere
+    said so**. The user found out days later because notifications simply stopped.
+
+    Two rules decide the answer, and both come from `resolve()`:
+
+    - **`enabled == False` is not a fault.** A disabled channel with no credential is a
+      deliberate choice (clearing the value with ``""`` is how "revert to .env" is
+      expressed, and ``enabled=0`` is how "do not send" is). Reporting it would train the
+      user to dismiss the banner (the §T57 *"always red, so never read"* lesson).
+    - **A missing field is any REQUIRED field with no value from either source.** Every
+      field in `CHANNEL_SPECS` is required — Telegram needs both ``bot_token`` and
+      ``chat_id`` — so ``missing`` is every field whose ``resolve()`` source is ``None``,
+      in the spec's order so the report is stable.
+
+    Derived, never stored: the answer is computed from `resolve()` on every call, so there
+    is no second place that can drift from it. ``resolved`` lets a caller that already
+    called `resolve()` hand the dict in instead of reading the DB twice.
+
+    The shape is what `public_settings()` embeds per channel, so the API and any other
+    reader agree by construction:
+
+        {"state": "live" | "off" | "unconfigured",
+         "problem": None | "enabled_without_credential",
+         "missing": [{"field": "webhook_url", "label": "Webhook URL"}, ...]}
+    """
+    resolved = resolved if resolved is not None else resolve(channel)
+    spec = CHANNEL_SPECS[channel]
+    enabled = bool(resolved["enabled"])
+    missing = [
+        {"field": name, "label": field_spec["label"]}
+        for name, field_spec in spec["fields"].items()
+        if not (resolved["fields"].get(name) or {}).get("value")
+    ]
+
+    if not enabled:
+        return {"state": "off", "problem": None, "missing": []}
+    if missing:
+        return {"state": "unconfigured", "problem": "enabled_without_credential", "missing": missing}
+    return {"state": "live", "problem": None, "missing": []}
+
+
+def health_report() -> Dict[str, Any]:
+    """Every channel's `health_for()`, plus the count a badge and a banner both need.
+
+    ``unconfigured`` is the list of channel ids that are **enabled and missing a required
+    field** — the only thing that should raise a badge or a banner (§T95 acceptance d/e).
+    The count is derived from the same loop, so the number and the list cannot disagree.
+    """
+    channels = {channel: health_for(channel) for channel in CHANNEL_SPECS}
+    unconfigured = [channel for channel, health in channels.items() if health["state"] == "unconfigured"]
+    return {
+        "channels": channels,
+        "unconfigured": unconfigured,
+        "unconfigured_count": len(unconfigured),
+    }
+
+
+def _roll_up(channels: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The top-level `health` block from health dicts a caller already has.
+
+    `public_settings()` goes through this rather than calling `health_report()`, because
+    that would call `resolve()` a second time for each channel: two reads of the DB could
+    report one channel's health in `channels[..].health` and a different answer in the
+    roll-up — exactly the drift this card exists to remove. One read, one answer.
+    """
+    unconfigured = [channel for channel, health in channels.items() if health["state"] == "unconfigured"]
+    return {"unconfigured": unconfigured, "unconfigured_count": len(unconfigured)}
+
+
 def public_settings(channels: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     """The GET shape: masked values, `set` flags and where each value came from."""
     wanted = list(channels) if channels is not None else list(CHANNEL_SPECS)
     out: Dict[str, Any] = {}
+    health: Dict[str, Dict[str, Any]] = {}
     for channel in wanted:
         spec = CHANNEL_SPECS[channel]
         resolved = resolve(channel)
@@ -178,6 +254,10 @@ def public_settings(channels: Optional[Iterable[str]] = None) -> Dict[str, Any]:
                 "secret": bool(field_spec["secret"]),
                 "source": info["source"],
             }
+        # §T95: the explicit signal a client renders a banner and a badge from, so
+        # nothing has to infer "enabled but unconfigured" from the two flags above.
+        # DERIVED from the same `resolve()` call — never a stored copy.
+        health[channel] = health_for(channel, resolved)
         out[channel] = {
             "label": spec["label"],
             "enabled": resolved["enabled"],
@@ -185,9 +265,16 @@ def public_settings(channels: Optional[Iterable[str]] = None) -> Dict[str, Any]:
             # actually send. A Test button can still fire on a typed target while
             # this is false.
             "configured": all(f["set"] for f in fields.values()),
+            "health": health[channel],
             "fields": fields,
         }
-    return {"channels": out, "supported": list(CHANNEL_SPECS)}
+    return {
+        "channels": out,
+        "supported": list(CHANNEL_SPECS),
+        # §T95 top-level roll-up: the burger badge's count and the feed banner's list, so
+        # both read one number instead of re-deriving it from `channels`.
+        "health": _roll_up(health),
+    }
 
 
 def save_channels(payload: Dict[str, Any]) -> Dict[str, Any]:

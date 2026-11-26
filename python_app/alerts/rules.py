@@ -35,14 +35,17 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 # Vocabulary — one entry per row of §T18's trigger table, in the matrix's order.
 # ---------------------------------------------------------------------------
 
-#: The nine triggers §T18 exposes. Kept as a tuple so it can be echoed by
-#: `GET /api/notifier/rules` (`supported`) without a client guessing.
+#: The triggers this build exposes. §T18 declared nine; §T82 added the tenth,
+#: `watchlist_removed` (the other half of "notifications for price changes and removal").
+#: Kept as a tuple so it can be echoed by `GET /api/notifier/rules` (`supported`) without a
+#: client guessing.
 TRIGGERS: Tuple[str, ...] = (
     "new_brand_item",
     "price_drop",
     "price_ceiling",
     "title_keywords",
     "watchlist_price_drop",
+    "watchlist_removed",
     "attribute_match",
     "new_seller_item",
     "scan_health",
@@ -58,6 +61,7 @@ LISTING_TRIGGERS: Tuple[str, ...] = (
     "price_ceiling",
     "title_keywords",
     "watchlist_price_drop",
+    "watchlist_removed",
     "attribute_match",
     "new_seller_item",
 )
@@ -91,6 +95,7 @@ TRIGGER_LABELS: Dict[str, str] = {
     "price_ceiling": "New item under a price ceiling",
     "title_keywords": "Title keyword match",
     "watchlist_price_drop": "Watchlist-only price drops",
+    "watchlist_removed": "Saved listing removed",
     "attribute_match": "Size / condition / category match",
     "new_seller_item": "New item from a seller",
     "scan_health": "Scan health alert",
@@ -360,8 +365,14 @@ class ListingEvent:
     is_new: bool = False
     is_price_drop: bool = False
     old_price: Optional[int] = None
-    #: The item is in the user's watchlist (`viewed_items`, §T18 trigger 5).
+    #: The item is in the user's watchlist (`watchlist`, §T82 — it was `viewed_items`
+    #: from §T18 until §T82 wired the save button to a store of its own).
     watched: bool = False
+    #: §T82: the watchlist pass could not see the item on its own page, for the
+    #: `removed_misses`-th consecutive time. Set by `watchlist.run_watchlist_pass()` and
+    #: only for the `watchlist_removed` trigger.
+    is_removed: bool = False
+    removed_misses: int = 0
 
     @property
     def item_key(self) -> str:
@@ -490,6 +501,8 @@ def render(rule: Any, event: ListingEvent) -> Dict[str, Any]:
 
     if trigger in PRICE_DROP_TRIGGERS:
         prefix = "🚨 [PRICE DROP]"
+    elif trigger == "watchlist_removed":
+        prefix = "🗑 [REMOVED]"
     elif trigger == "price_ceiling":
         prefix = "💸 [UNDER CEILING]"
     elif trigger == "title_keywords":
@@ -621,6 +634,15 @@ def match(rule: Any, event: ListingEvent) -> Decision:
             return _no_match(
                 normalised, f"brand '{event.brand}' is not in this rule's brand list"
             )
+
+    elif trigger == "watchlist_removed":
+        # §T82: the *pass* decides removal (N consecutive misses, `watchlist.py`);
+        # this trigger only says *which* saved items a removal about them is news.
+        # So it needs an actual removal on a saved item, and nothing else.
+        if not event.is_removed:
+            return _no_match(normalised, "listing was not seen to be removed")
+        if not event.watched:
+            return _no_match(normalised, "listing is not in the watchlist")
 
     elif trigger == "price_ceiling":
         ceiling = _as_int(knobs.get("max_price_yen"))

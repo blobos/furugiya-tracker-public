@@ -80,8 +80,9 @@ PADDING_TAIL_MIN_PAGES = int(os.getenv("PADDING_TAIL_MIN_PAGES", "2"))
 # throw the repeats away. With the stores sorted newest-first, a page whose cards are all
 # already stored means everything deeper is older still -- so the walk can stop there.
 # `FULL_RESWEEP=1` re-reads every page (needed to pick up price drops and re-check sold
-# items); the daemon sets the same thing for its first sweep each day
-# (`worker.should_full_resweep()`), so an incremental sweep can never be the only sweep.
+# items); the daemon sets the same thing on every `FULL_RESWEEP_EVERY_DAYS`-th sweep
+# (`worker.should_full_resweep()` over the counted cadence in §T78 below), so an
+# incremental sweep can never be the only sweep.
 FULL_RESWEEP = os.getenv("FULL_RESWEEP", "").strip().lower() in ("1", "true", "yes")
 
 # --- Bazzstore JSON fallback probe (TASKS.md section T5) ---
@@ -169,9 +170,77 @@ MERCARI_FETCH_DETAILS = os.getenv("MERCARI_FETCH_DETAILS", "1").strip().lower() 
 # that; raise it via MERCARI_DETAIL_LIMIT if you want more depth.
 MERCARI_DETAIL_LIMIT = int(os.getenv("MERCARI_DETAIL_LIMIT", "5"))
 
-# Daily Scan Schedule (24-hour clock)
+# --- Scan schedule: the daemon's cadence (TASKS.md §T78) ---
+# The daemon used to sweep once a day at `DAILY_SCAN_HOUR:DAILY_SCAN_MINUTE` and say
+# so (`Daily scheduler active`), which read as "automated pulls" while the feed
+# honestly said "1d ago" -- measured 2026-11-11: every `scan_runs` sweep started at
+# 09:00, one per day. The schedule is now an **interval**, measured from the last
+# sweep that FINISHED (`scan_schedule.next_due_at`), so a restart neither skips a
+# sweep nor postpones one and a missed one is caught up exactly once on boot.
+#
+# `SCAN_INTERVAL_HOURS` is the CHEAP sweep: the §T13.5 known-key stop makes it stop
+# as soon as a page's cards are all stored, so six hours is affordable.
+SCAN_INTERVAL_HOURS = max(0.25, float(os.getenv("SCAN_INTERVAL_HOURS", "6")))
+# `FULL_RESWEEP_EVERY_DAYS` is the FULL sweep: every page of every target is re-read,
+# which is the only thing that refreshes a price drop or a sold flag (§T13.5). It is
+# a *cadence* in days and is converted to a count of sweeps
+# (`scan_schedule.sweeps_per_full_resweep`) because that is what a 6-hour schedule can
+# actually keep: 7 days at 6 h is every 28th sweep, not "once a day".
+FULL_RESWEEP_EVERY_DAYS = max(1.0, float(os.getenv("FULL_RESWEEP_EVERY_DAYS", "7")))
+# The two schedules are separately configurable, which is what the user asked for
+# ("cheap scan time/frequency" and "full scan time/frequency"): an optional preferred
+# hour (0-23, LOCAL time) for each. Unset/empty means "no preferred hour", i.e. the
+# sweep runs the moment the interval expires. A preferred hour only nudges a due
+# sweep forward to the next occurrence of that hour -- it can never pull a sweep
+# earlier than its interval, so it cannot make a cheap sweep expensive.
+def _optional_hour(raw: Optional[str]) -> Optional[int]:
+    """`""` -> `None` (no preference); `"9"` -> `9`; anything else -> `None`.
+
+    Clamped rather than raising: a bad hour in `.env` must not stop the daemon from
+    booting, and "no preferred hour" is a working schedule.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        hour = int(text)
+    except ValueError:
+        return None
+    return hour if 0 <= hour <= 23 else None
+
+
+INCREMENTAL_PREFERRED_HOUR = _optional_hour(os.getenv("INCREMENTAL_PREFERRED_HOUR", ""))
+FULL_PREFERRED_HOUR = _optional_hour(os.getenv("FULL_PREFERRED_HOUR", ""))
+# Legacy fixed-hour knobs. Nothing schedules on them any more; they stay because
+# `DAILY_SCAN_HOUR` is documented (§T38's environment reference, README) and a
+# deployment may still set them. `daemon_loop()` logs one line when they are present
+# so the change is visible rather than silent.
 DAILY_SCAN_HOUR = 9
 DAILY_SCAN_MINUTE = 0
+
+# --- The watched items' own re-check (TASKS.md §T82) ---
+# A saved listing is re-read **per item**: one page load of that listing's own URL, to
+# learn whether its price moved and whether it is still listed. This is deliberately NOT
+# a sweep -- it creates no target and no scan job, because a watch is a per-item fact and
+# the watchlist can be large. The work is bounded in three ways, each its own number so a
+# deployment can slow it down without touching the sweep's schedule (§T78 is untouched):
+#
+#   WATCHLIST_RESCAN_HOURS          how often the pass runs (the user asked for 2 days)
+#   WATCHLIST_MAX_CHECKS_PER_PASS   at most this many items per pass (the rate limit)
+#   WATCHLIST_REMOVAL_MISSES        consecutive misses before "removed" is believed
+#
+# The interval is measured from the END of the last finished pass (`watchlist.next_pass_due_at`),
+# exactly the rule §T78 gave the sweep, so a restart neither skips a pass nor replays one.
+WATCHLIST_RESCAN_HOURS = max(0.25, float(os.getenv("WATCHLIST_RESCAN_HOURS", "48")))
+# 100 items is a few minutes of paced requests (politeness_delay_seconds() between each),
+# and a 2-day interval gives that plenty of room. A bigger watchlist is covered over
+# several passes rather than in one long burst -- the oldest `last_checked_at` goes first.
+WATCHLIST_MAX_CHECKS_PER_PASS = max(1, int(os.getenv("WATCHLIST_MAX_CHECKS_PER_PASS", "100")))
+# "Removal" needs a definition: a listing that vanishes from ONE page load has not
+# necessarily been removed (a 404, a block, a layout change). Two consecutive misses is the
+# default; 1 means "notify on the first miss", which config.py lets a deployment choose but
+# never defaults to, because a single miss is not evidence (TASKS.md §T82 acceptance (e)).
+WATCHLIST_REMOVAL_MISSES = max(1, int(os.getenv("WATCHLIST_REMOVAL_MISSES", "2")))
 
 # Notifications (Leave empty or set via environment variable)
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")

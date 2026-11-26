@@ -178,8 +178,9 @@ but is 27% of the inventory" (§T13.2).
 
 - **What it does:** re-reads every page of every target instead of stopping at the first page whose
   cards are all already stored. Needed to pick up price drops and sold flags.
-- **Absent:** incremental sweep. **Safe**, because the daemon forces one full resweep a day
-  regardless (`worker.should_full_resweep()`), so an incremental sweep is never the only sweep.
+- **Absent:** incremental sweep. **Safe**, because the daemon forces a full resweep every
+  `FULL_RESWEEP_EVERY_DAYS` (default 7, §T78) regardless (`worker.should_full_resweep()`), so an
+  incremental sweep is never the only sweep.
 - **Malformed:** never raises. Only `1` / `true` / `yes` (case-insensitive) enable it, so
   `FULL_RESWEEP=on` is **silently off** — the one place a plausible-looking value is wrong.
 - **Verify:** `docker compose exec worker python -c "import config; print(config.FULL_RESWEEP)"` → `True`/`False`.

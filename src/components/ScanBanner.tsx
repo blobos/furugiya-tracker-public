@@ -16,7 +16,8 @@ import {
   HelpCircle,
   PauseCircle
 } from 'lucide-react';
-import { ScanProgress, PendingCaptcha, BlockedTarget, PlatformScanState } from '../types';
+import { ScanProgress, PendingCaptcha, BlockedTarget, PlatformScanState, LastPullPayload } from '../types';
+import { advanceAge, describeLastPull, formatPullAge } from '../utils/lastPull';
 import {
   PLATFORM_SCAN_STATE_LABELS,
   describePlatformScanState,
@@ -31,7 +32,7 @@ interface ScanBannerProps {
   totalListings: number;
   newCount: number;
   priceDropCount: number;
-  lastPulledAt: Date | null | string;
+  lastPull: LastPullPayload | null;
   exchangeRate?: number;
   awaitingCaptcha?: PendingCaptcha | null;
   /** Open the noVNC solve panel for the pending challenge. */
@@ -116,8 +117,26 @@ const shortStamp = (value: string | null): string => {
  * Renders nothing at all until the backend (or the interim `/api/targets` fallback)
  * has answered, so an unknown state is never dressed up as a verdict.
  */
-const ScanCoverageStrip: React.FC<{ states: PlatformScanState[] }> = ({ states }) => {
-  const ordered = useMemo(() => sortPlatformScanStates(states), [states]);
+const ScanCoverageStrip: React.FC<{
+  states: PlatformScanState[];
+  /** §T68: the server's per-platform finish times, keyed by platform id. */
+  byPlatform?: LastPullPayload['by_platform'];
+  /** The server's clock when it measured those ages — the label advances from it. */
+  serverNow?: string;
+  /** The banner's 30 s tick, so every age on screen moves together. */
+  nowMs: number;
+}> = ({ states, byPlatform, serverNow, nowMs }) => {
+  // §T84: this `useMemo` is the exact line that blanked the page on 2026-11-20.
+  // `sortPlatformScanStates()` does `[...states]`, so a caller that forgot to pass `platforms`
+  // (measured: `App.tsx`'s `setScanProgress({...})` dropped it) threw `TypeError: states is not
+  // iterable` *during render*, with no boundary above it — React unmounted the tree and the page
+  // went white. The caller is fixed and `sanitiseScanStatusPayload()` now guarantees the shape,
+  // but a render path must not depend on every future caller remembering that: a non-array here
+  // draws nothing instead of throwing.
+  const ordered = useMemo(
+    () => (Array.isArray(states) ? sortPlatformScanStates(states) : []),
+    [states]
+  );
   if (ordered.length === 0) return null;
 
   const countOf = (kind: PlatformScanState['kind']) =>
@@ -158,13 +177,24 @@ const ScanCoverageStrip: React.FC<{ states: PlatformScanState[] }> = ({ states }
             (PLATFORM_CONFIGS as Record<string, { shortName?: string } | undefined>)[state.platform]
               ?.shortName ?? state.platform;
           const stamp = shortStamp(state.lastScannedAt);
+          // §T68: how long ago this platform's own pull finished, from the **server's**
+          // clock (`by_platform`), not from `last_scanned_at` parsed in the browser. A
+          // platform with no finished run is simply absent from `by_platform`, and an
+          // unreadable age is dropped rather than printed as "just now".
+          const pull = byPlatform?.[state.platform];
+          const pullAge = pull
+            ? formatPullAge(advanceAge(serverNow, pull.age_seconds, nowMs))
+            : '';
+          const pullAgeLabel = pullAge && pullAge !== 'age unknown' ? pullAge : '';
           return (
             <li
               key={state.platform}
               // The words carry the state; the title carries the evidence behind it.
               title={`${name}: ${describePlatformScanState(state)}${
                 stamp ? ` · last scanned ${stamp}` : ''
-              }${state.blocked > 0 ? ` · ${state.blocked} target(s) skipped by the anti-bot guard` : ''}\n${label.hint}`}
+              }${state.blocked > 0 ? ` · ${state.blocked} target(s) skipped by the anti-bot guard` : ''}${
+                pullAgeLabel ? ` · last finished ${pullAgeLabel}` : ''
+              }\n${label.hint}`}
               className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] ${style.chip}`}
             >
               <span
@@ -181,6 +211,11 @@ const ScanCoverageStrip: React.FC<{ states: PlatformScanState[] }> = ({ states }
                   {state.listings.toLocaleString('en-US')}
                 </span>
               )}
+              {/* §T68: the platform's own time-since, so "scanned" stops meaning
+                  "sometime in the last month". Words first, never a bare number. */}
+              {pullAgeLabel && (
+                <span className="text-slate-400/80 whitespace-nowrap">{pullAgeLabel}</span>
+              )}
             </li>
           );
         })}
@@ -196,7 +231,7 @@ export const ScanBanner: React.FC<ScanBannerProps> = ({
   totalListings,
   newCount,
   priceDropCount,
-  lastPulledAt,
+  lastPull,
   exchangeRate,
   awaitingCaptcha,
   onOpenSolve,
@@ -212,19 +247,19 @@ export const ScanBanner: React.FC<ScanBannerProps> = ({
     return () => clearInterval(id);
   }, []);
 
-  const lastPulledText = useMemo(() => {
-    if (!lastPulledAt) return "—";
-    const d = lastPulledAt instanceof Date ? lastPulledAt : new Date(lastPulledAt);
-    if (isNaN(d.getTime())) return "—";
-    const diffSec = Math.max(0, Math.floor((now - d.getTime()) / 1000));
-    let rel: string;
-    if (diffSec < 60) rel = "just now";
-    else if (diffSec < 3600) rel = `${Math.floor(diffSec / 60)}m ago`;
-    else if (diffSec < 86400) rel = `${Math.floor(diffSec / 3600)}h ago`;
-    else rel = `${Math.floor(diffSec / 86400)}d ago`;
-    const abs = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    return `${rel} · ${abs}`;
-  }, [lastPulledAt, now]);
+  /**
+   * §T68 — the whole label, in one place.
+   *
+   * Before this card the banner built the string itself, from a `Date` the *browser* had
+   * stamped after a UI-triggered scan (or from `new Date('2026-11-10 09:34:00')`, which JS
+   * reads as local). Now the server sends the finished-at stamp, the age it measured and
+   * the clock it measured with, and `describeLastPull()` words it. Nothing here invents a
+   * time: with no payload, or an old backend that does not send one, the chip says so.
+   */
+  const lastPullSentence = useMemo(
+    () => describeLastPull(lastPull, { nowMs: now }),
+    [lastPull, now]
+  );
 
   return (
     // §T51 removed the banner's left column: a hero heading ("Unified
@@ -286,11 +321,23 @@ export const ScanBanner: React.FC<ScanBannerProps> = ({
 
             <div className="w-px h-3.5 bg-slate-800" />
 
-            {/* Last successful marketplace pull time */}
-            <div className="flex items-center gap-1.5 text-xs text-slate-300" title="Time listings were last pulled from the marketplaces">
+            {/* §T68: when the last pull *finished*, in the viewer's timezone, plus the
+                time since — both from the server (§T26: the stored text is UTC). A stale
+                pull is coloured AND has a sentence below; colour alone is not a state
+                (§T33's rule). */}
+            <div
+              className="flex items-center gap-1.5 text-xs text-slate-300"
+              title={lastPullSentence.text}
+            >
               <Clock className="w-3.5 h-3.5 text-slate-400" />
-              <span className="font-mono font-bold text-slate-100">{lastPulledText}</span>
-              <span className="text-[11px] text-slate-400">Last pulled</span>
+              <span
+                className={`font-mono font-bold ${
+                  lastPullSentence.stale ? 'text-rose-300' : 'text-slate-100'
+                }`}
+              >
+                {lastPullSentence.chip}
+              </span>
+              <span className="text-[11px] text-slate-400">Last pull</span>
             </div>
           </div>
 
@@ -331,6 +378,20 @@ export const ScanBanner: React.FC<ScanBannerProps> = ({
         </div>
       </div>
 
+      {/* §T68 acceptance (c): a stale pull is *flagged*, not merely printed. The chip above
+          turns rose, and this line says why — the daemon pulls daily, so a gap past 26 h
+          means the schedule has stopped rather than that the feed is quiet. Words, not
+          colour alone (§T33). */}
+      {lastPullSentence.stale && (
+        <div className="mt-4 pt-3 border-t border-[#1f2638] flex items-start gap-2 text-[11px] text-rose-300 animate-in fade-in">
+          <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" aria-hidden="true" />
+          <span>
+            <span className="font-semibold">Last pull is stale</span> — {lastPullSentence.staleNote}.
+            The listings below are the last ones fetched.
+          </span>
+        </div>
+      )}
+
       {/* Per-platform scan coverage (§T30).
           §T29's whole failure was silence: 23,291 rows, all Mercari, and nothing on
           screen said the other five platforms had never completed a sweep. Each chip
@@ -339,7 +400,12 @@ export const ScanBanner: React.FC<ScanBannerProps> = ({
           distinguishable in greyscale, in a screenshot, and for a colour-blind
           reader. The row counts here deliberately do NOT touch the platform pills:
           those keep §T28's server totals. */}
-      <ScanCoverageStrip states={progress.platforms} />
+      <ScanCoverageStrip
+        states={progress.platforms}
+        byPlatform={lastPull?.by_platform}
+        serverNow={lastPull?.server_now}
+        nowMs={now}
+      />
 
       {/* Human-in-the-loop CAPTCHA banner */}
       {awaitingCaptcha && (

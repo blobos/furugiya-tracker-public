@@ -399,20 +399,49 @@ def discord_embed(
     """One Discord embed, built from §T12's field names.
 
     Extracted so the single-item sender and the §T36 batched sender cannot drift: a
-    batch is literally a list of these, and each embed keeps its **own** `image.url`,
-    which is the property the end-to-end test asserts.
+    batch is literally a list of these, and each embed keeps its **own** `image.url`
+    and its **own** `url`, which are the two properties the end-to-end tests assert.
+
+    **§T71 — the link is visible, not merely present.** The user report was *"the
+    notifications in discord don't have link, so i can't go to the listing directly"*,
+    while `"url": url` had been in this dict all along and every stored row has an
+    `item_url`. The reason is Discord's rendering: it turns an embed's **title** into a
+    hyperlink and renders the description as plain Markdown. The title used to read
+    `{brand} — {platform}`, so the only clickable text named the shop and nothing in the
+    message looked like a product link. Both explicit options from the card are taken,
+    because they fail differently: the title is the primary affordance (one click on the
+    product name) and the description's `[View listing on …](url)` survives a client that
+    shows the embed without its title, and survives a reader who does not know a title is
+    a link. Markdown in the description is rendered by Discord, verified against the
+    provider's own payload shape in `tests/test_notifier_links.py`.
+
+    An empty `url` (a source that never reported one) omits the key entirely rather than
+    sending `"url": ""`, which Discord renders as a link to the current page — a dead
+    link the user would click. The brand/platform line is not lost either: it moves to
+    the top of the description, so the message still says where the item came from.
     """
     color = 0xE02424 if is_price_drop else 0x1A56DB
-    return {
-        "title": f"{brand} — {platform}",
-        "description": f"**{title}**\n\n**Price:** {price_str}",
-        "url": url,
+    heading = f"**{brand} — {platform}**" if brand or platform else ""
+    lines = [heading] if heading else []
+    lines += [f"**{title}**" if title else "", "", f"**Price:** {price_str}"]
+    if url:
+        lines += ["", f"[View listing on {platform or 'the store'}]({url})"]
+    embed: Dict[str, Any] = {
+        # The clickable text is the product itself. `title` is never empty: an empty
+        # embed title is not rendered at all, and a missing title on a 10-embed batch
+        # would make the message scan worse than the brand line it replaced.
+        "title": title or f"{brand} — {platform}".strip(" —"),
+        "description": "\n".join(lines).strip(),
+        # Per-embed, never a payload-level `url`: a batch is one POST carrying up to ten
+        # embeds, and a body-level link would leave nine of them unclickable.
+        **({"url": url} if url else {}),
         "color": color,
         # Per-embed, never a payload-level image: Discord renders 10 embeds in one
         # message and each one needs its own thumbnail.
         **({"image": {"url": image_url}} if image_url else {}),
         "footer": {"text": "Japanese Designer Fashion Tracker"},
     }
+    return embed
 
 
 DISCORD_HEADERS = {

@@ -334,6 +334,12 @@ async def scrape_mercari(
         sep = "&" if "?" in url else "?"
         url = f"{url}{sep}sort=created_time&order=desc"
 
+    # §T80: the URL's own `exclude_keyword` is a first-class filter, not a hint. The user
+    # pastes one link per site with that site's exclusions inside it, so a card the link
+    # asked Mercari not to return must not be stored even if the store returned it anyway.
+    # The brand-level list stays the fallback for platforms/URLs that carry none.
+    exclude_keywords = effective_exclude_keywords(url, exclude_keywords)
+
     walk = _MercariWalk(url, brand_name, exclude_keywords, brand_aliases)
 
     try:
@@ -891,3 +897,71 @@ def should_exclude(title: str, exclude_keywords_str: str) -> bool:
         if ex and ex in title_lower:
             return True
     return False
+
+
+# --- Exclusions that live in the URL itself (TASKS.md §T80) ------------------
+# The user's model is *"the exclusions needed all in that 1 url per site"*, and Mercari is
+# the one platform in this repo that expresses an exclusion in a search URL:
+# `?exclude_keyword=<csv>`. This repo already builds such a URL for a catalogue row
+# (`bookmarks_parser.py`'s seed list: `exclude_keyword=裸石, ラフシモンズ, …`), so the
+# parameter is real and not a guess.
+#
+# Mercari applies it **server-side**, which means the filtered cards never reach us. That
+# is not a reason to skip the check, and the reason is the one this card is about: a pasted
+# URL is now the primary input, and a user who pastes `?exclude_keyword=リング` expects the
+# ring listings to be gone. Relying only on the store's server means the guarantee is
+# untestable offline and silently lost if the store drops the parameter. So the URL's own
+# value is merged into the filter this scraper already applies (`should_exclude()`), which
+# makes the exclusion provable with a fake page and idempotent in production: a card the
+# server already dropped is never seen, and a card it did not drop is now dropped anyway.
+#
+# **Which platforms honour URL-level exclusions, measured from the scrapers:**
+#
+#   mercari      YES -- `?exclude_keyword=` is the store's own filter (this function).
+#   rakuten      in the URL's own syntax only (`/mall/<term>%20-word/`), passed through
+#                verbatim; there is no brand-level filter to fall back on.
+#   kindal       no query exclusion the scraper acts on; `matches_brand_aliases()` is the
+#   trefac       only relevance gate.
+#   vector_park  same as kindal.
+#   bazzstore    same (its Searchanise feed takes `q=` only).
+#   2ndstreet    same (parked).
+#   ragtag       same (parked).
+#
+# So for every platform except Mercari, an exclusion has to be expressed in the store's
+# own URL grammar, and the brand-level `exclude_keywords` field does **nothing** outside
+# Mercari (`worker.py` passes it to `scrape_mercari()` only). That asymmetry is stated here
+# rather than left for a user to discover.
+EXCLUDE_QUERY_PARAM = "exclude_keyword"
+
+
+def url_exclude_keywords(url: str) -> str:
+    """The `exclude_keyword` value a Mercari search URL carries, or `""`.
+
+    Read with `parse_qsl`, never by substring, for the reason `mercari_target_is_keyword()`
+    gives: a target could legitimately contain that text in another parameter.
+    """
+    try:
+        query = parse_qsl(urlsplit(url or "").query, keep_blank_values=True)
+    except ValueError:
+        return ""
+    for key, value in query:
+        if key == EXCLUDE_QUERY_PARAM and (value or "").strip():
+            return value.strip()
+    return ""
+
+
+def effective_exclude_keywords(url: str, brand_excludes: str = "") -> str:
+    """The brand row's exclude list plus the URL's, de-duplicated, in that order.
+
+    Returning ONE comma-separated string (the shape `should_exclude()` parses) rather than
+    a list keeps the two sources interchangeable: the brand-level field is the fallback the
+    card names, and a URL's own value is the primary one, and a caller never has to know
+    which produced a token.
+    """
+    seen: list[str] = []
+    for source in (brand_excludes or "", url_exclude_keywords(url)):
+        for token in str(source).replace("\uff0c", ",").split(","):
+            cleaned = token.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+    return ", ".join(seen)

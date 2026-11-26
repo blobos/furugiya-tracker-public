@@ -112,6 +112,130 @@ def _false_friend_alias(title: str, aliases: Sequence[str]) -> str:
     return ""
 
 
+def unspaced_split_rows(brand_filter: str = "") -> Dict[str, Any]:
+    """Rows the §T69 unspaced-alias rule rejects, per platform and stored brand.
+
+    **Read-only**, like everything else in this tool: it opens a connection, runs
+    one SELECT and closes. It answers the question a purge would need -- *how much
+    stock does this rule change?* -- without changing anything.
+
+    The verdict is `matches_brand_aliases()` itself, imported from `scrapers.base`,
+    so the count cannot drift from the gate (the §T62 discipline). A row is counted
+    only when its verdict **flips**: the ordinary collapsed matcher would keep it
+    and the shipped one drops it. Rows no alias matches at all are not this rule's
+    business.
+    """
+    from scrapers.base import UNSPACED_ALIASES, normalize_separator_text
+
+    alias_map = _brand_alias_map(get_brands(only_active=False))
+    wanted = brand_filter.strip().lower()
+    per_brand: Counter = Counter()
+    per_platform: Counter = Counter()
+    samples: Dict[str, List[str]] = {}
+    totals = {"rows": 0, "judged": 0, "split": 0, "already": 0, "newly": 0}
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT platform, brand_name, title FROM listings ORDER BY platform, brand_name"
+        ).fetchall()
+
+    for row in rows:
+        totals["rows"] += 1
+        brand_name = row["brand_name"] or ""
+        if wanted and wanted not in brand_name.lower():
+            continue
+        aliases = alias_map.get(brand_name) or alias_map.get(brand_name.lower())
+        if not aliases:
+            continue
+        totals["judged"] += 1
+        title = row["title"] or ""
+        separator_haystack = normalize_separator_text(title)
+        # The alias that the rule is aimed at, present in the collapsed title but
+        # never as one unbroken run in the separator view.
+        normalised_title = normalize_match_text(title)
+        offending = [
+            alias
+            for alias in aliases
+            if normalize_match_text(alias) in UNSPACED_ALIASES
+            and normalize_match_text(alias) in normalised_title
+            and not _has_unbroken_occurrence(normalize_match_text(alias), separator_haystack)
+        ]
+        if not offending:
+            continue
+        # Only a verdict flip counts: another alias may still name the brand.
+        if matches_brand_aliases(title, aliases):
+            continue
+        totals["split"] += 1
+        if totals["split"] > 2000:
+            continue
+        # Split the flip in two, because they are NOT the same finding:
+        #   *already dropped* -- the T47 matcher dropped it too (a false-friend word
+        #   such as DOUBLE THICK); this card changes nothing for that row
+        #   *newly dropped*   -- T47 kept it and §T69 drops it. That is this card's
+        #   own effect, and the only number that should be quoted as such.
+        already = not _pre_t47_false_friend_match(title, aliases)
+        if already:
+            totals["already"] += 1
+        else:
+            totals["newly"] += 1
+        per_brand[brand_name] += 1
+        per_platform[row["platform"] or "?"] += 1
+        bucket = samples.setdefault(brand_name, [])
+        if len(bucket) < 10:
+            kind = "already" if already else "NEW"
+            bucket.append(f"[{row['platform']}] ({kind}) {title}")
+
+    return {
+        "db": str(DB_PATH),
+        "totals": totals,
+        "per_brand": per_brand,
+        "per_platform": per_platform,
+        "samples": samples,
+    }
+
+
+def _pre_t47_false_friend_match(title: str, aliases: Sequence[str]) -> bool:
+    """Would the §T47 rules alone (no §T69) keep this title? The control.
+
+    Rebuilds the pre-T69 verdict from the shipped pieces: an alias matches as a
+    substring and is rejected only by the `FALSE_FRIEND_WORDS` deny-list. Used to
+    tell "§T69 newly drops this" from "§T47 already dropped it".
+    """
+    from scrapers.base import SHORT_ALIAS_LENGTH, _is_latin_alias, normalize_match_text
+
+    haystack = normalize_match_text(title)
+    tokens = set(_title_tokens(title))
+    if not haystack:
+        return False
+    for alias in aliases:
+        normalised = normalize_match_text(alias) or alias
+        if not normalised:
+            continue
+        if len(normalised) >= SHORT_ALIAS_LENGTH:
+            if normalised not in haystack:
+                continue
+            if _is_latin_alias(normalised) and _latin_alias_hits_false_friend(normalised, haystack):
+                continue
+            return True
+        if normalised in tokens:
+            return True
+    return False
+
+
+def _has_unbroken_occurrence(alias: str, separator_haystack: str) -> bool:
+    """Local copy of the matcher's unbroken-run test, for this read-only count."""
+    from scrapers.base import _SEPARATOR_MARK
+
+    if not alias or not separator_haystack:
+        return False
+    start = separator_haystack.find(alias)
+    while start != -1:
+        if _SEPARATOR_MARK not in separator_haystack[start : start + len(alias)]:
+            return True
+        start = separator_haystack.find(alias, start + 1)
+    return False
+
+
 def _brand_alias_map(brands: Sequence[Dict[str, Any]]) -> Dict[str, List[str]]:
     """`brand_name` as stored -> its alias list, keyed lower-case too."""
     out: Dict[str, List[str]] = {}
@@ -228,13 +352,56 @@ def _print_report(result: Dict[str, Any], show: int) -> None:
                 print(f"      {title}")
 
 
+def _print_unspaced_report(result: Dict[str, Any], show: int) -> None:
+    """The §T69 measurement: rows the unspaced-alias rule drops. Read-only."""
+    totals = result["totals"]
+    split = totals["split"]
+    judged = totals["judged"]
+    pct = (100.0 * split / judged) if judged else 0.0
+
+    print(f"db: {result['db']}")
+    print(f"listings scanned: {totals['rows']}")
+    print(f"rows filed under a brand with aliases (judged): {judged}")
+    print(f"T69 rows the unspaced rule drops: {split}  ({pct:.4f}% of {judged})")
+    print(f"  already dropped by §T47 (false-friend word, this card changes nothing): {totals['already']}")
+    print(f"  NEWLY dropped by §T69 (T47 kept them):                                 {totals['newly']}")
+    print()
+    print("per platform:")
+    if not result["per_platform"]:
+        print("  (none)")
+    for platform, count in result["per_platform"].most_common():
+        print(f"  {platform:<16} {count}")
+    print()
+    print("per stored brand_name:")
+    if not result["per_brand"]:
+        print("  (none)")
+    for brand, count in result["per_brand"].most_common(20):
+        print(f"  {brand:<32} {count}")
+    if show:
+        print()
+        print(f"sample titles (up to {show} brands):")
+        for brand, titles in list(result["samples"].items())[:show]:
+            print(f"  {brand}:")
+            for title in titles:
+                print(f"    {title}")
+
+
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--brand", default="", help="only rows filed under this brand_name")
     parser.add_argument("--show", type=int, default=0, help="print sample titles for N brands")
+    parser.add_argument(
+        "--unspaced",
+        action="store_true",
+        help="measure the §T69 unspaced-alias rule instead of the §T47 tally",
+    )
     args = parser.parse_args(argv)
+
+    if args.unspaced:
+        _print_unspaced_report(unspaced_split_rows(args.brand), args.show)
+        return 0
 
     _print_report(scan(args.brand), args.show)
     return 0

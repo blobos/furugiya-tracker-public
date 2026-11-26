@@ -1,3 +1,61 @@
+/**
+ * A **brand umbrella**: catalogue brands that are sublabels of one house, which a user picks as
+ * one brand (TASKS.md §T70).
+ *
+ * The report behind this: one house filed under several of its own lines showed *nothing* when
+ * a single line's pill was picked. Two separate defects produced it, and this table is the half
+ * that is a *display decision* rather than a spelling one:
+ *
+ * - a stored spelling the catalogue does not carry used to be filtered out by an exact string
+ *   compare — that is `utils/brandMatch.ts`'s job;
+ * - and a house's lines are one brand to a shopper but separate catalogue rows, so picking one
+ *   hid the other's rows.
+ *
+ * **Nothing here changes what is stored.** `listings.brand_name` and the `brands` table keep
+ * their own spellings and their own rows — the umbrella is applied when a row is *matched and
+ * grouped in the feed*, and (since §T88) a parent/child *link* may also be stored on the brand
+ * row. This table is the display grouping; the link is the stored relationship.
+ *
+ * The map is explicit on purpose — a derived rule ("take the first two words") is exactly how a
+ * short fragment became a spelling of an unrelated line. If a house gains a line, add one line
+ * here.
+ */
+export interface BrandUmbrella {
+  /** What the picker shows and what a row groups under. Matches a catalogue `name` exactly. */
+  umbrella: string;
+  /** Catalogue `name`s folded into it. The umbrella's own name may appear here too, harmlessly. */
+  members: string[];
+}
+
+/**
+ * The houses whose lines are one brand to a shopper.
+ *
+ * Every member is a **real catalogue row** (`MASTER_CATALOG`); coverage lives in
+ * `src/utils/brandMatch.test.ts` §8, which fails if a member stops existing. Adding a member
+ * that is not in the catalogue would silently do nothing, which is why it is asserted.
+ */
+export const BRAND_UMBRELLAS: BrandUmbrella[] = [
+  {
+    umbrella: 'Yohji Yamamoto (All Lines)',
+    members: ['Yohji Yamamoto (All Lines)', 'Yohji Yamamoto POUR HOMME'],
+  },
+  {
+    umbrella: 'Comme des Garçons (Multi)',
+    // Only one CDG row exists in the catalogue today. Keeping the table entry explicit means
+    // any HOMME / SHIRT / NOIR line added later is one comma away from joining, rather than
+    // silently becoming a rival pill — the defect this card is about.
+    members: ['Comme des Garçons (Multi)'],
+  },
+  {
+    umbrella: 'Beautiful People',
+    members: ['Beautiful People'],
+  },
+  {
+    umbrella: 'Mihara Yasuhiro',
+    members: ['Mihara Yasuhiro'],
+  },
+];
+
 export interface BrandEntry {
   id: string;
   name: string;

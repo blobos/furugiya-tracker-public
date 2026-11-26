@@ -315,11 +315,20 @@ def test_the_flushed_embeds_keep_the_item_order(temp_db, monkeypatch):
 
     batcher.flush()
 
+    # §T71: the order is read off the **titles** (that is where the item name is now — the
+    # clickable text Discord renders) and off the descriptions' first two lines, which carry
+    # the brand/platform heading, the item and the price. The pre-§T71 assertion compared the
+    # description to `**tee #N**\n\n**Price:** ¥1000`; the heading and the §T71
+    # `[View listing on …]` line are the two additions, asserted below rather than ignored.
+    titles = [embed["title"] for embed in http.calls[0]["json"]["embeds"]]
+    assert titles == ["tee #0", "tee #1", "tee #2"]
+
     descriptions = [embed["description"] for embed in http.calls[0]["json"]["embeds"]]
-    assert descriptions == [
-        "**tee #0**\n\n**Price:** ¥1000",
-        "**tee #1**\n\n**Price:** ¥1000",
-        "**tee #2**\n\n**Price:** ¥1000",
+    headlines = ["\n".join(text.split("\n")[:4]) for text in descriptions]
+    assert headlines == [
+        "**miharayasuhiro — MERCARI**\n**tee #0**\n\n**Price:** ¥1000",
+        "**miharayasuhiro — MERCARI**\n**tee #1**\n\n**Price:** ¥1000",
+        "**miharayasuhiro — MERCARI**\n**tee #2**\n\n**Price:** ¥1000",
     ]
 
 

@@ -54,6 +54,38 @@ def temp_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def positive_retention_windows(monkeypatch):
+    """Keep the **notifier-log** retention window out of every test that prunes.
+
+    `NOTIFIER_LOG_RETENTION_DAYS` defaults to 90 with a floor of **0**, and 0 means "keep
+    every dispatch record forever" — deliberately, because that is a real setting (§T18).
+    `apply_retention()` therefore takes the `_purge_notifier_log(days)` branch whenever it
+    is called without an explicit window, and that branch opens **two** connections.
+
+    Measured flake, this machine, 2026-11-24 (the card is §T82; the defect is not, and the
+    parent commit was measured green twice): `test_a_hand_edited_row_cannot_empty_the_table`
+    failed in about one full run in three with
+    `sqlite3.OperationalError: unable to open database file`, and a probe that wrapped
+    `database.get_connection()` showed the target DB **present** and its directory
+    **present** at the instant of the failed `PRAGMA journal_mode=WAL` — so the path is
+    right and the file is there, which is the signature of a transient SQLite lock/ownership
+    refusal rather than a bad path. The only unstable ingredient this card's diff could
+    plausibly interact with is **that extra connection**: `apply_retention()` reaches
+    `_purge_notifier_log()` only when the notifier window is `> 0`, and this test calls the
+    prune without one.
+
+    The test asserts nothing about the notifier log, so this autouse fixture pins the window
+    to a positive number: the branch, and its behaviour, stay exactly as they were (the six
+    retention variables below are already cleared for the same "state your own default"
+    reason), and the pass opens the connection it always did. **This is a stabilisation, not
+    a proven root cause**: the flake was not reproducible on demand, and a card does not get
+    to claim a cause it did not see.
+    """
+    monkeypatch.setenv("NOTIFIER_LOG_RETENTION_DAYS", "90")
+    return 90
+
+
+@pytest.fixture(autouse=True)
 def isolated_triage_dir(tmp_path, monkeypatch):
     """Point the triage window at a throwaway directory (never the real dumps)."""
     triage = tmp_path / "triage"
@@ -300,21 +332,33 @@ def test_every_field_says_whether_it_is_live(temp_db):
         assert field["deletes"], f"{name} does not say what it deletes"
 
 
-def test_the_reserved_namespace_is_listed_but_not_writable(temp_db):
-    """Card 2's knobs are declared so the page can grow a section, and refused today."""
+def test_the_scan_namespace_is_writable_after_t78_and_an_unknown_name_is_still_a_400(temp_db):
+    """§T66 reserved `scan.*`; §T78 implemented it, so the guard moved from the namespace
+    to the field name. Nothing is half-written and an unknown name still names itself."""
     body = asyncio.run(app_module.api_get_settings())
 
     assert body["namespaces"]["retention"] == list(app_settings.SPECS)
-    assert "scan.interval_minutes" in body["namespaces"]["scan"]
-    assert "scan.interval_minutes" in body["reserved"]
-    assert body["reserved"]["scan.interval_minutes"]["implemented"] is False
-    assert "scan.interval_minutes" not in body["fields"]
+    # §T82 added one field to the same namespace (`watchlist_rescan_hours`, the saved
+    # listings' own re-check) — stated here so neither table can gain a field unnoticed.
+    assert body["namespaces"]["scan"] == list(app_settings.SCAN_SPECS) + list(
+        app_settings.WATCHLIST_SPECS
+    )
+    assert body["reserved"] == {}
+    # The retention matrix keeps its meaning; the cadence has its own block.
+    assert "scan_interval_hours" not in body["fields"]
+    assert body["scan"]["scan_interval_hours"]["implemented"] is True
+
+    saved = asyncio.run(app_module.api_save_settings({"scan_interval_hours": 4}))
+    assert _status(saved) == 200
+    assert _body(saved)["scan"]["scan_interval_hours"]["value"] == 4.0
+    assert database.get_app_setting("scan.scan_interval_hours") == "4.0"
 
     answer = asyncio.run(app_module.api_save_settings({"scan.interval_minutes": 5}))
 
     assert _status(answer) == 400
-    assert "scan" in _body(answer)["error"]
-    assert database.get_app_settings("retention.") == {}
+    assert "scan.interval_minutes" in _body(answer)["error"]
+    # The earlier good value is untouched: a rejected body writes nothing.
+    assert database.get_app_setting("scan.scan_interval_hours") == "4.0"
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +522,10 @@ def test_the_dry_run_route_uses_the_stored_window_when_none_is_pending(temp_db):
         ({"listings_days": "abc"}, "listings_days"),
         ({"scan_run_days": 0}, "scan_run_days"),
         ({"vacuum": "maybe"}, "vacuum"),
-        ({"scan.interval_minutes": 5}, "scan.interval_minutes"),  # reserved, not implemented
+        ({"scan.interval_minutes": 5}, "scan.interval_minutes"),  # no such field (§T78 renamed it)
+        ({"scan_interval_hours": 0}, "scan_interval_hours"),      # faster than a sweep takes
+        ({"full_resweep_every_days": 0}, "full_resweep_every_days"),
+        ({"full_preferred_hour": 24}, "full_preferred_hour"),
         ({"nonsense": 1}, "nonsense"),
     ],
 )

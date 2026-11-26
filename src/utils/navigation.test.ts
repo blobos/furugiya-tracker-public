@@ -79,10 +79,16 @@ for (const tab of PRE_TAB_BAR_TABS) {
 // ---------------------------------------------------------------------------
 
 const ids = DESTINATIONS.map((spec) => spec.id);
+/**
+ * §T74 added the Brands page, so the count is now the pre-§T51 tabs, plus
+ * Options (§T51), plus Brands (§T74). Written out rather than `ids.length + 1` so
+ * a card that adds a destination has to come here and say so — which is the
+ * whole assertion.
+ */
 equal(
-  `all ${PRE_TAB_BAR_TABS.length} tabs plus Options are listed`,
+  `all ${PRE_TAB_BAR_TABS.length} tabs plus Options and Brands are listed`,
   ids.length,
-  PRE_TAB_BAR_TABS.length + 1
+  PRE_TAB_BAR_TABS.length + 2
 );
 equal("the id list has no duplicates", ids.length, new Set(ids).size);
 for (const spec of DESTINATIONS) {
@@ -100,6 +106,9 @@ const EVERY_DESTINATION: AppDestination[] = [
   "builder",
   "targets",
   "notifier",
+  // §T74: the Brands page. Added here as well as in the array above, because this
+  // list is the hand-written mirror that catches a union member with no row.
+  "brands",
   "python",
   "options",
 ];
@@ -129,9 +138,9 @@ equal(
 );
 equal("there is no duplicate inside the menu sections", inGroups.length, new Set(inGroups).size);
 equal(
-  "Views holds the four working views in their pre-§T51 order",
+  "(f) Views holds the pre-§T51 working views in order, with Brands (§T74) appended",
   destinationsInGroup("work").map((spec) => spec.id),
-  ["catalog", "builder", "targets", "notifier"]
+  ["catalog", "builder", "targets", "notifier", "brands"]
 );
 check(
   "(c) Options is in the menu, in the System section",
@@ -251,6 +260,93 @@ equal(
   check(
     "(c) the Options page links to the local setup walkthrough",
     appSource.includes('onClick={() => setSelectedTab("python")}')
+  );
+
+  // -------------------------------------------------------------------------
+  // §T79: the header title block is the way home.
+  //
+  // The block used to be plain markup, so from a non-feed view the burger menu was
+  // the only route back. These assertions pin the five things that make it a real
+  // control rather than a `<div onClick>`: it is a `<button type="button">`, the
+  // tile + name + badge are all inside it, it is named for its destination, it
+  // selects the feed through the *same* handler the menu entries call, and it holds
+  // no second interactive element. `App.tsx` is stripped of comments first — this
+  // card's own note beside the markup quotes the tag it wrote, so the note is not
+  // evidence of what renders (the same rule §T51 applied to the banner).
+  // -------------------------------------------------------------------------
+
+  const appJsx = stripComments(appSource);
+  /** The title block as rendered: `<button id="btn-header-home">` through its `</button>`. */
+  const homeButton = appJsx.match(/<button[^>]*id="btn-header-home"[\s\S]*?<\/button>/);
+  check(
+    "(c) the header title block is a button (#btn-header-home)",
+    homeButton !== null,
+    "no `<button … id=\"btn-header-home\">` in App.tsx's rendered markup"
+  );
+  const homeMarkup = homeButton ? homeButton[0] : "";
+  /** What the button renders, minus its own tags. */
+  const homeInner = homeMarkup.replace(/^<button[^>]*>/, "").replace(/<\/button>$/, "");
+
+  check(
+    '(c) it is a real <button type="button">, not a div with an onClick',
+    /^<button[^>]*type="button"/.test(homeMarkup),
+    "the title block must be a native button so Enter/Space work without a key handler"
+  );
+  check(
+    "(a) the tile, the name and the badge are one hit target",
+    ["JDF", "JAPANESE DESIGNER TRACKER", "Unified Multi-Platform"].every((text) =>
+      homeInner.includes(text)
+    ),
+    "one of the title block's three parts renders outside the button"
+  );
+  check(
+    "(d) the title block button names its destination",
+    /aria-label="Go to the listings feed"/.test(homeMarkup),
+    "the button has no aria-label, so a screen reader announces the title as a link-less blob"
+  );
+  check(
+    "(a)+(b) it selects the feed through the same handler the menu entries call",
+    /onClick=\{\(\) => goToDestination\(DEFAULT_DESTINATION\)\}/.test(homeMarkup),
+    "the title block must call `goToDestination(DEFAULT_DESTINATION)`, not set state its own way"
+  );
+  check(
+    "(b) the menu renders from the same `selectedTab` the title block sets",
+    /<AppMenu[\s\S]*?selected=\{selectedTab\}/.test(appJsx) &&
+      /onSelect=\{goToDestination\}/.test(appJsx),
+    "the menu's current-entry tag would not follow a title-block click"
+  );
+  check(
+    "(c) the title block holds no second interactive element",
+    !/<(button|a|input|select|textarea)[\s>]/.test(homeInner),
+    "a nested control is both invalid HTML and a second, competing hit target"
+  );
+  check(
+    "(c) the title block holds phrasing content only (no <p> inside the button)",
+    !/<p[\s>]/.test(homeInner),
+    "a <p> inside a <button> is invalid and reflows the header"
+  );
+  check(
+    "(c) the title block is still the page's <h1>",
+    /<h1[^>]*>\s*<button[^>]*id="btn-header-home"/.test(appJsx),
+    "the app name must stay the one heading of the page"
+  );
+  check(
+    "(e) the title block hints at clickability: pointer cursor, hover and focus-visible ring",
+    /cursor-pointer/.test(homeMarkup) &&
+      /hover:bg-/.test(homeMarkup) &&
+      /focus-visible:ring-/.test(homeMarkup),
+    "a control with no pointer/hover/focus affordance reads as a dead label"
+  );
+
+  // (e): nothing else in the header moved — the title block is still left of the
+  // actions, and the actions keep their order and their ids.
+  const homeAt = appJsx.indexOf('id="btn-header-home"');
+  const addAt = appJsx.indexOf('id="btn-add-custom-listing"');
+  const menuAt = appJsx.indexOf('id="btn-app-menu"');
+  check(
+    "(e) the header keeps its order: title block, then Track Item URL, then the burger",
+    homeAt > 0 && addAt > homeAt && menuAt > addAt,
+    `positions were home=${homeAt}, add=${addAt}, menu=${menuAt}`
   );
 }
 

@@ -202,7 +202,12 @@ def test_notify_new_listing_still_uses_the_env_webhook(temp_db, monkeypatch):
 
     assert [call["url"] for call in recorder.calls] == [ENV_SECRET]
     payload = json.loads(recorder.calls[0]["data"])
-    assert payload["embeds"][0]["title"] == "miharayasuhiro — MERCARI"
+    # §T71 moved the clickable text from `brand — platform` to the product title (Discord
+    # hyperlinks the embed TITLE, which is the whole reason the notification had no visible
+    # link); the brand/platform line is still the first line of the description.
+    assert payload["embeds"][0]["title"] == "MA-1 bomber"
+    assert payload["embeds"][0]["description"].startswith("**miharayasuhiro — MERCARI**")
+    assert payload["embeds"][0]["url"] == "https://example.test/x"
 
 
 def test_a_disabled_channel_is_not_dispatched(temp_db, monkeypatch):

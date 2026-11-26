@@ -27,6 +27,7 @@ export type AppDestination =
   | "builder"
   | "targets"
   | "notifier"
+  | "brands"
   | "python"
   | "options";
 
@@ -96,6 +97,17 @@ export const DESTINATIONS: readonly DestinationSpec[] = [
     hint: "Channels, trigger rules and the dispatch log",
     group: "work",
     buttonId: "tab-btn-notifier",
+  },
+  {
+    // §T74. Placed after Notifier in the Views section: it is a working view (you
+    // do something there), not a diagnostic, so it belongs beside the other four
+    // rather than under System. Appended at the end of the group so no existing
+    // entry moves — `navigation.test.ts` pins that order.
+    id: "brands",
+    label: "Brands",
+    hint: "Add or remove a brand, and see what each platform will search",
+    group: "work",
+    buttonId: "tab-btn-brands",
   },
   {
     id: "python",

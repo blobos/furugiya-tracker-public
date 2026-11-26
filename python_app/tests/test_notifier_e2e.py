@@ -244,7 +244,12 @@ def test_the_request_body_is_the_payload_we_meant_to_send():
         body = stub.requests[0]["json"]
         assert list(body.keys()) == ["embeds"]
         embed = body["embeds"][0]
-        assert embed["title"] == "miharayasuhiro — MERCARI"
+        # §T71: the title is the clickable text Discord renders, so it is the product —
+        # `brand — platform` is the description's first line, and the body carries an
+        # explicit `[View listing on …](url)` as well.
+        assert embed["title"] == "Mihara Yasuhiro tee #0"
+        assert embed["description"].startswith("**miharayasuhiro — MERCARI**")
+        assert "[View listing on MERCARI](https://example.com/0)" in embed["description"]
         assert embed["url"] == "https://example.com/0"
         assert embed["footer"]["text"] == "Japanese Designer Fashion Tracker"
 

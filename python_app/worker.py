@@ -2,13 +2,19 @@ import asyncio
 import argparse
 import sys
 from collections import Counter
-from datetime import UTC, date, datetime, time as dtime
+from datetime import UTC, date, datetime, time as dtime, timedelta
 from time import monotonic
 from typing import Optional, List, Dict, Any, Tuple
 
+# The module as well as the names: §T78's dials are re-read at every sweep
+# (`daemon_cadence()`), so a value reloaded by a test or a settings change is seen
+# rather than a copy frozen at import.
+import config as config_module
 from config import (
     DAILY_SCAN_HOUR, 
-    DAILY_SCAN_MINUTE, 
+    DAILY_SCAN_MINUTE,
+    FULL_PREFERRED_HOUR,
+    INCREMENTAL_PREFERRED_HOUR,
     DEFAULT_HEADLESS,
     CAPTCHA_DISPLAY,
     VNC_URL,
@@ -37,7 +43,14 @@ from database import (
     mark_targets_scanned,
     get_notifier_rules,
     get_viewed_item_keys,
+    get_watchlist_item_keys,
+    last_finished_sweep,
+    recent_sweep_kinds,
 )
+import scan_schedule
+# §T82: the saved items' own per-item re-check. Imported as a module so `daemon_loop()` can
+# ask it when its next pass is due, and so a test can drive it without a browser.
+import watchlist
 from scrapers.base import BrowserManager, polite_sleep, reset_waf_blocks, get_waf_blocks, get_pending_captcha, force_clear_pending_captcha, set_captcha_allowed, captcha_allowed, aliases_for_target, brand_name_for_row
 from scrapers.mercari import scrape_mercari
 from scrapers.rakuten import scrape_rakuten
@@ -230,6 +243,141 @@ def interleave_platforms(targets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         round_index += 1
 
 
+def select_brand_targets(targets: List[Dict[str, Any]],
+                         brand_filter: Optional[str]) -> List[Dict[str, Any]]:
+    """Keep the targets `run_scan(brand_filter=...)` will scan (TASKS.md §T85).
+
+    The predicate used to live inline in `run_scan()`; it is here so "a brand pull is that
+    brand's targets, not a sweep" can be asserted without a browser. Unchanged in
+    behaviour: a case-insensitive SUBSTRING on `brand_name`, so the CLI (`--brand <name>`)
+    still finds every row naming the brand. An empty/absent filter keeps every target —
+    that is a sweep, and it is what §T85's per-brand route must never produce.
+    """
+    wanted = (brand_filter or "").strip().lower()
+    if not wanted:
+        return list(targets)
+    return [t for t in targets if wanted in (t.get("brand_name") or "").lower()]
+
+
+# ---------------------------------------------------------------------------
+# A brand pull's own state (TASKS.md §T85)
+# ---------------------------------------------------------------------------
+# `POST /api/brands/{id}/scan` answers straight away and the scan runs in the background,
+# so the Brands page needs somewhere to read "what happened to my pull". `IS_SCAN_RUNNING`
+# answers "is a scan going at all"; this answers "how did MY pull end", which is the
+# difference between a green tick and a truthful one.
+#
+# Process-local on purpose, and that is a stated limitation rather than an oversight: the
+# scan itself runs in the dashboard process (the route calls `run_scan()` in an asyncio
+# task), so the state and the work live in the same place. A pull started there while the
+# daemon container is sweeping cannot see the daemon's flag — the daemon is a separate
+# process — which is why `IS_SCAN_RUNNING` is still checked inside `run_scan()` itself:
+# the worst case is a pull that returns `{"status": "busy"}` and is recorded as failed,
+# never two browsers racing for one context.
+#
+# Keyed by brand id. One entry is all the UI needs (a newer pull replaces an older one,
+# and a pull in flight cannot be replaced at all — the route refuses while one runs).
+_BRAND_PULLS: Dict[int, Dict[str, Any]] = {}
+
+BRAND_PULL_STATES = ("running", "done", "failed")
+
+
+def record_brand_pull_state(brand_id: int, *, state: str, name: str = "",
+                            target_count: int = 0, message: str = "",
+                            new_items: int = 0, price_drops: int = 0,
+                            total_targets: int = 0,
+                            started_at: Optional[str] = None,
+                            finished_at: Optional[str] = None) -> Dict[str, Any]:
+    """Store how one brand's newest pull stands; returns the stored entry (§T85)."""
+    try:
+        key = int(brand_id)
+    except (TypeError, ValueError):
+        return {}
+    if state not in BRAND_PULL_STATES:
+        # A typo must not invent a state the UI cannot render: refuse loudly.
+        raise ValueError(f"unknown pull state {state!r}; expected one of {BRAND_PULL_STATES}")
+    entry = dict(_BRAND_PULLS.get(key) or {})
+    entry.update({
+        "brand_id": key,
+        "brand_name": name or entry.get("brand_name") or "",
+        "state": state,
+        "message": message,
+        # 0 means "not stated here", so a later call never erases the count an earlier one
+        # knew (the route sets it, then `_finish_brand_pull()` closes the pull without it).
+        "target_count": int(target_count) if target_count else int(entry.get("target_count") or 0),
+        "total_targets": int(total_targets),
+        "new_items": int(new_items),
+        "price_drops": int(price_drops),
+        "started_at": started_at or entry.get("started_at"),
+        "finished_at": finished_at,
+    })
+    _BRAND_PULLS[key] = entry
+    return dict(entry)
+
+
+def brand_pull_state(brand_id: int) -> Optional[Dict[str, Any]]:
+    """The newest pull for one brand, or `None` when it was never pulled this process."""
+    try:
+        entry = _BRAND_PULLS.get(int(brand_id))
+    except (TypeError, ValueError):
+        return None
+    return dict(entry) if entry else None
+
+
+def brand_pull_running(brand_id: int) -> bool:
+    """True when *this* brand has a pull in flight (a different brand may be running)."""
+    entry = brand_pull_state(brand_id) or {}
+    return entry.get("state") == "running"
+
+
+def clear_brand_pull_state() -> None:
+    """Drop every recorded pull. Used by the tests, and by nothing in production."""
+    _BRAND_PULLS.clear()
+
+
+def _utc_text(moment: Optional[datetime] = None) -> str:
+    """`YYYY-MM-DD HH:MM:SS` in UTC, the spelling `targets.last_scanned_at` uses."""
+    return (moment or datetime.now(UTC)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _finish_brand_pull(brand_id: Optional[int], result: Dict[str, Any]) -> None:
+    """Turn `run_scan()`'s own answer into the state a brand's row renders (§T85).
+
+    Only a `completed` / `completed_with_warnings` scan is `done`. Everything else —
+    `busy` (another scan got the lock first), `failed` (a crash, or no browser) — is
+    recorded `failed` with the reason `run_scan()` gave, which is the whole point: a green
+    tick for a scan that did not finish is exactly the lie this card forbids.
+
+    Never raises: this runs on the crash path too, and a bookkeeping error must not turn a
+    recorded scan into an unhandled exception.
+    """
+    if not brand_id:
+        return
+    try:
+        outcome = (result or {}).get("status")
+        finished = _utc_text()
+        if outcome in ("completed", "completed_with_warnings"):
+            new_items = int((result or {}).get("new_items") or 0)
+            found = int((result or {}).get("total_found") or 0)
+            message = f"Pulled {int((result or {}).get('total_targets') or 0)} target(s): {found} found, {new_items} new."
+            record_brand_pull_state(
+                brand_id, state="done", message=message,
+                total_targets=int((result or {}).get("total_targets") or 0),
+                new_items=new_items,
+                price_drops=int((result or {}).get("price_drops") or 0),
+                finished_at=finished,
+            )
+            return
+        reason = (result or {}).get("message") or (result or {}).get("error") or (
+            f"the scan ended with status {outcome!r}"
+        )
+        record_brand_pull_state(
+            brand_id, state="failed", message=str(reason), finished_at=finished,
+        )
+    except Exception as state_err:  # a bookkeeping bug must not mask the scan result
+        print(f"[WARN] could not record the brand pull state: {state_err}")
+
+
 class PlatformBudget:
     """Per-platform wall-clock slice for one sweep (TASKS.md §T30).
 
@@ -345,41 +493,70 @@ def known_keys_for_scan(targets: List[Dict[str, Any]],
     return {p: v for p, v in known.items() if v}
 
 
-def should_full_resweep(last_full_sweep: Optional[date], today: date) -> bool:
-    """True when `today` has not had a full resweep yet (TASKS.md §T13.5).
+def should_full_resweep(sweeps_since_full: int,
+                        cadence: Optional["scan_schedule.Cadence"] = None) -> bool:
+    """True when the sweep due now should be the exhaustive one (§T13.5, §T78).
 
-    The daemon's once-a-day exhaustive sweep. The known-key stop is what makes a
-    repeat sweep cheap, but cheap is only safe while *something* still re-reads the
-    stored rows: without a forced full sweep every sweep after the first would stop
-    on the same known keys and a price drop or a sold flag would freeze at whatever
-    the first incremental sweep saw.
+    The known-key stop is what makes a repeat sweep cheap, but cheap is only safe
+    while *something* still re-reads the stored rows: without a forced full sweep every
+    sweep after the first would stop on the same known keys and a price drop or a sold
+    flag would freeze at whatever the first incremental sweep saw.
 
-    Pure so the schedule is testable without waiting a day: `None` means "no full
-    sweep since this process started", so a daemon restart forfeits nothing -- its
-    first sweep is a full one. `FULL_RESWEEP=1` still forces it for every sweep.
+    Pre-§T78 this was `last_full_sweep != today` -- one full sweep per CALENDAR DAY,
+    held in the process. That is wrong for an interval schedule in both directions: at
+    6 h it made every sweep of the day after the first incremental for no reason, and
+    a restart reset it, so a container restarted often made every sweep full. The
+    cadence is now a COUNT (`scan_schedule.kind_for_next_sweep`), read back from
+    `scan_runs`, so it is the same answer before and after a restart.
     """
-    return last_full_sweep != today
+    cadence = cadence or scan_schedule.Cadence.from_settings(
+        getattr(config_module, "SCAN_INTERVAL_HOURS", None),
+        getattr(config_module, "FULL_RESWEEP_EVERY_DAYS", None),
+    )
+    return scan_schedule.kind_for_next_sweep(int(sweeps_since_full or 0), cadence) == (
+        scan_schedule.KIND_FULL
+    )
 
 
 # Global scanning lock so concurrent manual scans don't clash
 IS_SCAN_RUNNING = False
 CURRENT_SCAN_PROGRESS = {"status": "idle", "scanned": 0, "total": 0, "new": 0, "drops": 0, "blocked": 0, "awaiting_captcha": None}
 
-async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional[str] = None, headless: bool = DEFAULT_HEADLESS, allow_captcha: Optional[bool] = None, display: Optional[str] = None, full_resweep: Optional[bool] = None) -> Dict[str, Any]:
+async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional[str] = None, headless: bool = DEFAULT_HEADLESS, allow_captcha: Optional[bool] = None, display: Optional[str] = None, full_resweep: Optional[bool] = None, kind: Optional[str] = None, brand_id: Optional[int] = None) -> Dict[str, Any]:
     """
     Executes a scan over active targets.
     Can be called via CLI or directly via the FastAPI on-demand scan endpoint.
 
     `full_resweep` overrides `config.FULL_RESWEEP` for this one call: `None` keeps the
     env value (the CLI and the API path), `True` re-reads every page, and the daemon
-    passes `True` once a day so a sweep the known-key stop made cheap never leaves the
-    stored rows stale (TASKS.md §T13.5).
+    passes `True` on every `FULL_RESWEEP_EVERY_DAYS`-th sweep so a sweep the known-key
+    stop made cheap never leaves the stored rows stale (TASKS.md §T13.5).
+
+    `kind` (`incremental` / `full`, TASKS.md §T78) is recorded on the sweep's own
+    `scan_runs` row so the cadence can be *proved* rather than inferred from a log
+    line. `None` keeps the pre-§T78 NULL for a CLI or UI-triggered scan, which is not
+    the schedule's business.
+
+    `brand_id` (TASKS.md §T85) is for a caller that must *report* on one brand's pull:
+    `POST /api/brands/{id}/scan` passes it, and this function records the pull's own
+    outcome (`running` -> `done` / `failed`) under that id, so the Brands page can show
+    what actually happened instead of a tick it hoped for. The scan itself is the same
+    `brand_filter` scan; the id never selects a target, so a wrong id cannot widen one.
     """
     global IS_SCAN_RUNNING, CURRENT_SCAN_PROGRESS
     if IS_SCAN_RUNNING:
-        return {"status": "busy", "message": "A scan is already running."}
+        # §T85: a pull that loses the race for the lock is a FAILED pull, not a queued one.
+        # There is no queue on purpose: the browser context is single, and a second scan
+        # waiting in the dark would open a second browser the moment the first released it.
+        busy = {"status": "busy", "message": "A scan is already running."}
+        _finish_brand_pull(brand_id, busy)
+        return busy
 
     IS_SCAN_RUNNING = True
+    # Bound before the filter runs so the crash handler can always close a pull that never
+    # got as far as counting its targets.
+    brand_pull_brand_id: Optional[int] = int(brand_id) if brand_id else None
+    brand_pull_targets = 0
     # Initialised before the try so the crash handler below can always close
     # the scan run, even when the failure happens before they are assigned.
     run_id: Optional[int] = None
@@ -445,8 +622,13 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
             # A rules read must never stop a scan from storing listings.
             print(f"[WARN] notifier rules unavailable, no alerts this sweep: {notify_err}")
             notify_rules = []
+        # §T82: `watched=` now reads the **watchlist** table, not `viewed_items`. §T18 wired
+        # trigger 5 to the Mark-all-seen store, which the save/star button never wrote — so a
+        # rule a user enabled could not fire for an item a user had actually saved. The
+        # sweep keeps the trigger working for saved items a sweep happens to re-read; the
+        # watchlist pass (`watchlist.py`) is what re-reads them on its own 2-day cadence.
         try:
-            watched_keys = set(get_viewed_item_keys())
+            watched_keys = set(get_watchlist_item_keys())
         except Exception as watched_err:
             print(f"[WARN] watchlist unavailable ('watchlist_price_drop' rules skip): {watched_err}")
             watched_keys = set()
@@ -481,7 +663,20 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
                 f"{', '.join(sorted(DISABLED_PLATFORMS))}"
             )
         if brand_filter:
-            targets = [t for t in targets if brand_filter.lower() in (t.get("brand_name") or "").lower()]
+            # §T85: the predicate is a function, so the per-brand route's "8 targets, not a
+            # sweep" claim is pinned by a test on the same code the scan runs.
+            targets = select_brand_targets(targets, brand_filter)
+            # §T85: a caller that wants to report on ONE brand's pull says which row it is
+            # (`POST /api/brands/{id}/scan`). Recorded here, after the filter, so the
+            # outcome a row shows is the outcome of the scan that actually ran — including
+            # `busy` and a crash, which are the two ways a real button can be lied to.
+            if brand_pull_brand_id:
+                brand_pull_targets = len(targets)
+                record_brand_pull_state(
+                    brand_pull_brand_id, state="running", name=brand_filter,
+                    target_count=brand_pull_targets, message="Pulling…",
+                    started_at=_utc_text(),
+                )
 
         # Consignment budget: scan at most N targets per store per sweep, rotating
         # by `last_scanned_at` so a capped sweep still reaches every brand over a
@@ -518,7 +713,11 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
         # target short (two brands can share a store's stock).
         known_keys = known_keys_for_scan(targets, full_resweep)
 
-        run_id = record_scan_start(platform=platform_filter or "all")
+        # §T78: `kind` records which cadence this sweep was, on the top-level row only
+        # (the per-platform rows below inherit the sweep through `sweep_id`). The
+        # daemon passes `incremental`/`full`; a CLI or UI-triggered scan passes nothing
+        # and keeps the pre-§T78 NULL, because it is not the schedule's business.
+        run_id = record_scan_start(platform=platform_filter or "all", kind=kind)
         print(f"=== Starting Scan Run #{run_id} ({total_targets} targets) ===")
 
         # Per-platform time slice (§T30): `interleave_platforms()` gave every platform
@@ -572,7 +771,9 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
                 record_scan_end(run_id, 0, 0, 0, status="failed", error_log=error_msg)
                 IS_SCAN_RUNNING = False
                 CURRENT_SCAN_PROGRESS["status"] = "failed"
-                return {"status": "failed", "error": error_msg}
+                failed = {"status": "failed", "error": error_msg}
+                _finish_brand_pull(brand_pull_brand_id, failed)
+                return failed
 
             for idx, target in enumerate(targets, 1):
                 platform = target["platform"]
@@ -828,7 +1029,7 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
         IS_SCAN_RUNNING = False
 
         print(f"\n=== Scan Finished! Found: {total_found} | New: {new_items_count} | Price Drops: {price_drops_count} ===")
-        return {
+        finished = {
             "run_id": run_id,
             "total_targets": total_targets,
             "total_found": total_found,
@@ -836,6 +1037,9 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
             "price_drops": price_drops_count,
             "status": status
         }
+        # §T85: the brand row's own outcome -- `done` only for a scan that really finished.
+        _finish_brand_pull(brand_pull_brand_id, finished)
+        return finished
     except Exception as exc:
         # An escaping error must never leave the busy lock set: that used to make
         # every later scan return 409 "busy" until the API was restarted.
@@ -858,7 +1062,10 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
                 )
             except Exception as rec_err:
                 print(f"[WARN] Could not close the crashed scan run: {rec_err}")
-        return {"status": "failed", "error": str(exc)}
+        crashed = {"status": "failed", "error": str(exc)}
+        # §T85: a crashed pull is a FAILED pull on its brand's row, with the reason.
+        _finish_brand_pull(brand_pull_brand_id, crashed)
+        return crashed
     finally:
         # §T36: never leave Discord rows claimed-but-unsent. Anything still queued (a
         # crash mid-target, or a target whose own error skipped the per-target flush)
@@ -876,53 +1083,302 @@ async def run_scan(brand_filter: Optional[str] = None, platform_filter: Optional
 
 
 
+def daemon_cadence() -> "scan_schedule.Cadence":
+    """The two dials, resolved **now** (TASKS.md §T78).
+
+    Precedence is §T66's, unchanged: a value saved on the Options page (the `scan.*`
+    namespace in `settings.py`, resolved at call time) overrides the `.env` default
+    `config.py` parsed. Resolved per sweep rather than once at boot, so changing the
+    interval on the Options page takes effect without restarting the container -- the
+    same "live" contract the retention fields have.
+
+    `settings` is imported here, not at module scope: `settings` imports `database`, and
+    `worker` is imported by `app.py`, so a module-scope import would make that cycle real.
+    """
+    import settings as app_settings
+
+    def dial(name: str, fallback: Any) -> Any:
+        # A settings table that cannot be read (a fresh DB, a broken volume) must not
+        # stop the daemon: the env default is a working schedule.
+        try:
+            return app_settings.resolve(name)
+        except Exception as exc:
+            print(f"[DAEMON] could not read {name} ({exc}); using .env default {fallback}")
+            return fallback
+
+    return scan_schedule.Cadence.from_settings(
+        dial("scan_interval_hours", config_module.SCAN_INTERVAL_HOURS),
+        dial("full_resweep_every_days", config_module.FULL_RESWEEP_EVERY_DAYS),
+    )
+
+
+def _preferred_hour_for(kind: str) -> Optional[int]:
+    """The optional preferred hour for a sweep kind, read live like the dials.
+
+    Separate schedules for the cheap and the full sweep is what the user asked for; the
+    hour is a *preference*, so an unreadable one falls back to the `.env` value and a
+    missing one means "run the moment the interval expires".
+    """
+    import settings as app_settings
+    fallback = FULL_PREFERRED_HOUR if kind == scan_schedule.KIND_FULL else INCREMENTAL_PREFERRED_HOUR
+    key = "full_preferred_hour" if kind == scan_schedule.KIND_FULL else "incremental_preferred_hour"
+    try:
+        configured = app_settings.resolve(key)
+    except Exception:
+        return fallback
+    if configured is None:
+        return None
+    try:
+        return int(configured)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _as_datetime(stamp: Any) -> Optional[datetime]:
+    """A stored `scan_runs` timestamp (naive UTC) -> a naive LOCAL `datetime`.
+
+    The daemon's waits are local wall-clock (`asyncio.sleep` on a duration, formatted
+    for a human), while `scan_runs` stores naive UTC (`database._utc_stamp()`), so the
+    conversion is explicit here rather than a subtraction of two clocks that disagree.
+    A value that does not parse is "no history", which makes the daemon run one sweep
+    now instead of waiting for an unreadable timestamp -- the safe direction.
+    """
+    if isinstance(stamp, datetime):
+        return stamp if stamp.tzinfo is None else stamp.astimezone().replace(tzinfo=None)
+    text = str(stamp or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone().replace(tzinfo=None)
+    return parsed.replace(tzinfo=UTC).astimezone().replace(tzinfo=None)
+
+
+def daemon_schedule_state(cadence: Optional["scan_schedule.Cadence"] = None,
+                          now: Optional[datetime] = None) -> "scan_schedule.BootPlan":
+    """The boot plan **from the database**: the last finished sweep and its kind history.
+
+    One function so `daemon_loop()` and the tests ask the same question of the same
+    store -- which is the point of §T78 (b): the interval is anchored to a sweep that
+    really happened, not to this process's boot. Never raises on a missing table: a
+    daemon that cannot read its own history behaves like a first boot (one full sweep,
+    then the interval).
+    """
+    cadence = cadence or daemon_cadence()
+    last: Optional[Dict[str, Any]] = None
+    kinds: List[Optional[str]] = []
+    try:
+        last = last_finished_sweep()
+        kinds = recent_sweep_kinds()
+    except Exception as exc:
+        print(f"[DAEMON] could not read sweep history ({exc}); treating this as a first boot")
+    anchor = None
+    if last:
+        anchor = _as_datetime(last.get("completed_at") or last.get("started_at"))
+    return scan_schedule.plan_on_boot(anchor, kinds, cadence, now)
+
+
+def next_wait_seconds(plan: "scan_schedule.BootPlan", now: Optional[datetime] = None,
+                      preferred_hour: Optional[int] = None) -> float:
+    """How long to sleep before `plan`'s sweep, honouring an optional preferred hour.
+
+    The preferred hour only ever makes the wait **longer** (forward to the next
+    occurrence of that local hour) -- never shorter -- so a preference cannot pull a
+    sweep inside its interval. `0.0` for a catch-up, which runs immediately.
+    """
+    if plan.run_now:
+        return 0.0
+    now = now or datetime.now()
+    target = plan.next_due_at
+    if preferred_hour is not None:
+        candidate = target.replace(hour=int(preferred_hour), minute=0, second=0, microsecond=0)
+        if candidate < target:
+            candidate = candidate + timedelta(days=1)
+        target = candidate
+    return max(0.0, (target - now).total_seconds())
+
+
+# The daemon's longest single `await asyncio.sleep()`, in seconds. A six-hour wait is slept
+# as 36 of these, so Ctrl+C / SIGTERM is handled within ten minutes instead of being
+# swallowed by one long sleep. Named (not a literal) so a test can tell the loop's waits
+# from its chunks -- and so the chunked sleep cannot silently become one long sleep.
+_SLEEP_CHUNK_SECONDS = 600.0
+
+
+async def _sleep_in_chunks(seconds: float, chunk: float = _SLEEP_CHUNK_SECONDS) -> None:
+    """Sleep `seconds`, in chunks so Ctrl+C / SIGTERM is handled promptly."""
+    remaining = max(0.0, float(seconds))
+    while remaining > 0:
+        step = min(remaining, chunk)
+        await asyncio.sleep(step)
+        remaining -= step
+
+
+# ---------------------------------------------------------------------------
+# The watchlist pass, inside the SAME loop (§T82)
+# ---------------------------------------------------------------------------
+# §T78 made one loop sleep until the next sweep. This card adds a *second* thing to do in
+# that loop — the saved items' per-item re-check — without touching the sweep's cadence:
+# the loop sleeps until whichever of the two is due first, and when it wakes it runs
+# whatever came due. Nothing here re-decides §T78's schedule (`daemon_schedule_state`,
+# `plan_on_boot`, `after_run`, `next_wait_seconds` are untouched).
+
+
+def watchlist_due_in_seconds(now: Optional[datetime] = None) -> float:
+    """Seconds until the next watchlist pass (0 when it is due now). Never raises."""
+    try:
+        return watchlist.due_in_seconds(now)
+    except Exception as exc:
+        # A broken watchlist read must not stop the sweep's own schedule.
+        print(f"[WARN] could not compute the watchlist pass time ({exc})")
+        return float("inf")
+
+
+def next_wake_seconds(sweep_wait: float,
+                      now: Optional[datetime] = None) -> Tuple[float, bool]:
+    """The loop's sleep and what it wakes for: `(seconds, runs_watchlist)`.
+
+    The sleep is the **shorter** of §T78's next sweep and §T82's next watchlist pass — so a
+    48 h pass is not postponed by a 6 h sweep — and the second element says which of the
+    two won, which is what the loop acts on.
+
+    **The sweep wins a tie (`<=`)**: a pass due at the same moment is run by the *next*
+    iteration, which is one wake-up later and still inside §T78's cadence. Deciding it the
+    other way would let a watchlist pass (a set of item pages) delay the sweep it tied with,
+    which is exactly what "do not touch the full-sweep schedule" forbids. A pass that is not
+    due at all (`inf`) can never win, so a daemon with nothing saved behaves byte-identically
+    to the pre-§T82 loop — which is what keeps §T78's own loop test honest.
+    """
+    watchlist_wait = watchlist_due_in_seconds(now)
+    if watchlist_wait < float(sweep_wait):
+        return max(0.0, watchlist_wait), True
+    return max(0.0, float(sweep_wait)), False
+
+
+async def run_watchlist_pass_safely() -> Optional[Dict[str, Any]]:
+    """Run one watchlist pass in its own browser context; never raise into the daemon.
+
+    A **separate** `BrowserManager` on purpose: a pass must not share the sweep's context
+    (it is not part of the sweep, and the sweep may be about to open its own), and a pass
+    that fails must not leave the sweep's browser in an unknown state.
+    """
+    try:
+        async with BrowserManager(headless=DEFAULT_HEADLESS) as context:
+            if not context:
+                print("[WATCHLIST] could not open a browser context: pass skipped")
+                return None
+            return await watchlist.run_watchlist_pass(context)
+    except Exception as exc:
+        print(f"[WARN] watchlist pass skipped: {exc}")
+        return None
+
+
 async def daemon_loop():
+    """The `--daemon` scheduler: an INTERVAL, restart-safe, with a full-resweep cadence.
+
+    Pre-§T78 this triggered at `DAILY_SCAN_HOUR:DAILY_SCAN_MINUTE` every day and said
+    *"Daily scheduler active"*, which read as "automated pulls" while the feed honestly
+    said "1d ago" (measured 2026-11-11: every `scan_runs` sweep started at 09:00, one per
+    day). Its `target_time.replace(day=now.day + 1)` would also have raised
+    `ValueError` on the 31st. The loop is now:
+
+    1. `daemon_schedule_state()` -- the cadence (live) and the last FINISHED sweep;
+    2. `plan_on_boot()` says wait, or catch up **once** if the due time has passed;
+    3. `run_scan(full_resweep=kind == 'full', kind=kind)` records which kind it was;
+    4. `after_run()` -- the next due time is the END of that sweep + the interval.
+
+    Every decision is a pure `scan_schedule` function, so the tests drive a clock
+    instead of sleeping (CONTRIBUTING §5 item 5).
     """
-    Background worker loop that triggers once daily at the designated DAILY_SCAN_HOUR.
-    """
-    print(f"[DAEMON] Daily scheduler active. Scheduled for {DAILY_SCAN_HOUR:02d}:{DAILY_SCAN_MINUTE:02d} local time.")
     # Retention once here and once after every scan below (TASKS.md §T15). A `--daemon`
     # worker can run for weeks without a restart, so without this hook the cleanup would
     # only ever happen on API boot -- i.e. never, in the container that actually writes
     # the rows. Pruning at start also clears a backlog left by a previous version.
     run_retention_safely()
-    # One sweep a day is a full resweep (TASKS.md §T13.5). The known-key stop makes a
-    # repeat sweep cheap, and only a forced full read keeps price drops and sold flags
-    # from freezing at whatever the first incremental sweep saw. Held in memory on
-    # purpose: a restart starts at `None`, i.e. its first sweep is exhaustive, which is
-    # the safe direction to be wrong in.
-    last_full_sweep: Optional[date] = None
+    # Creates the schema, which the first history read needs.
+    init_db()
+    if (DAILY_SCAN_HOUR, DAILY_SCAN_MINUTE) != (9, 0):
+        print(
+            f"[DAEMON] DAILY_SCAN_HOUR/DAILY_SCAN_MINUTE ({DAILY_SCAN_HOUR:02d}:"
+            f"{DAILY_SCAN_MINUTE:02d}) no longer schedule anything: use "
+            "SCAN_INTERVAL_HOURS / FULL_RESWEEP_EVERY_DAYS (Options page or .env)."
+        )
+
+    plan = daemon_schedule_state()
+    # The startup line states the REAL cadence (§T78 (d)). It replaces
+    # "[DAEMON] Daily scheduler active. Scheduled for 09:00 local time.", which is what
+    # made a once-a-day sweep look like the automated pulls the user expected.
+    print(f"[DAEMON] cadence: {scan_schedule.describe_cadence(plan)}.")
+    # §T82: the saved items' re-check, stated at boot the same way §T78 states its cadence,
+    # so "are my saved listings checked every 2 days" is answerable from `docker logs`.
+    try:
+        print(
+            f"[DAEMON] watchlist: up to {watchlist.max_checks_per_pass()} saved item(s) every "
+            f"{watchlist.rescan_hours():g} h (per item, not a sweep); removal after "
+            f"{watchlist.removal_misses_threshold()} consecutive miss(es)."
+        )
+    except Exception as exc:
+        print(f"[WARN] watchlist settings unreadable: {exc}")
+
     while True:
-        now = datetime.now()
-        target_time = now.replace(hour=DAILY_SCAN_HOUR, minute=DAILY_SCAN_MINUTE, second=0, microsecond=0)
-        
-        if now >= target_time:
-            # If already passed today, schedule for tomorrow
-            target_time = target_time.replace(day=now.day + 1)
-
-        wait_seconds = (target_time - now).total_seconds()
-        print(f"[DAEMON] Next daily scan in {wait_seconds / 3600:.2f} hours (at {target_time.strftime('%Y-%m-%d %H:%M:%S')}).")
-        
-        # Sleep in intervals so process remains responsive to Ctrl+C
-        while wait_seconds > 0:
-            sleep_chunk = min(wait_seconds, 600)
-            await asyncio.sleep(sleep_chunk)
-            wait_seconds -= sleep_chunk
-
-        print("\n[DAEMON] Triggering daily fashion tracking scan...")
-        today = datetime.now().date()
-        full = should_full_resweep(last_full_sweep, today)
-        if full:
-            print("[DAEMON] first sweep of the day: every page of every target is re-read")
-        else:
+        if plan.missed:
+            missed_hours = -plan.seconds_until_due / 3600
             print(
-                "[DAEMON] a full resweep already ran today: the known-key stop is armed "
-                "(set FULL_RESWEEP=1 to override)"
+                f"[DAEMON] the next sweep was due {missed_hours:.2f} h ago (downtime): "
+                "running ONE catch-up sweep now, then resuming the interval."
             )
-        await run_scan(full_resweep=full)
-        if full:
-            last_full_sweep = today
-        run_retention_safely()
+        if plan.run_now:
+            kind = plan.kind
+            label = "FULL resweep" if kind == scan_schedule.KIND_FULL else "incremental sweep"
+            print(
+                f"\n[DAEMON] Triggering {label} "
+                f"({plan.sweeps_since_full} sweep(s) since the last full resweep, "
+                f"one every {plan.cadence.sweeps_per_full})."
+            )
+            if kind == scan_schedule.KIND_INCREMENTAL:
+                print(
+                    "[DAEMON] the known-key stop is armed; every page is re-read on the "
+                    "next full resweep (set FULL_RESWEEP=1 to force one now)"
+                )
+            await run_scan(full_resweep=(kind == scan_schedule.KIND_FULL), kind=kind)
+            run_retention_safely()
+            plan = scan_schedule.after_run(
+                kind, plan.sweeps_since_full, plan.cadence, datetime.now()
+            )
+            print(f"[DAEMON] cadence: {scan_schedule.describe_cadence(plan)}.")
+            continue
+
+        # §T78's sweep wait, with §T82's pass folded in: the loop sleeps until whichever is
+        # due first, then runs whatever came due.
+        sweep_wait = next_wait_seconds(plan, preferred_hour=_preferred_hour_for(plan.kind))
+        wait, runs_watchlist = next_wake_seconds(sweep_wait)
+        if runs_watchlist:
+            print(
+                f"[DAEMON] sleeping {wait / 3600:.2f} h until the watchlist pass "
+                f"(the next {plan.kind} sweep is in {sweep_wait / 3600:.2f} h)."
+            )
+            await _sleep_in_chunks(wait)
+            # Ran unconditionally, on purpose: the sleep that was just taken was ``the
+            # pass is due``, and asking a SECOND clock whether it still is would make a
+            # wait of 0 s re-plan itself forever (the first stamps are ~0 ms old, so the
+            # answer flips between 0 and a whole interval). One wake, one pass.
+            await run_watchlist_pass_safely()
+            continue
+
+        print(
+            f"[DAEMON] sleeping {sweep_wait / 3600:.2f} h until the next {plan.kind} sweep "
+            f"({plan.next_due_at.strftime('%Y-%m-%d %H:%M')})."
+        )
+        await _sleep_in_chunks(sweep_wait)
+        # Re-plan rather than trust the sleep: the interval may have been changed on the
+        # Options page while the daemon slept, and a manual sweep can have moved the
+        # anchor. Re-reading is what makes a restart-equivalent (a changed 'last run')
+        # behave exactly like a restart.
+        plan = daemon_schedule_state()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Japanese Designer Fashion Tracker Worker")
@@ -932,15 +1388,22 @@ if __name__ == "__main__":
     parser.add_argument("--headed", action="store_true", help="Run with headed visual browser for debugging")
     parser.add_argument("--display", type=str, default=CAPTCHA_DISPLAY,
                         help="X display for the headed solve browser (default: CAPTCHA_DISPLAY, ':99' via python_app/vnc.sh). Use ':1' for the real desktop.")
-    parser.add_argument("--daemon", action="store_true", help="Run continuously with once-daily automatic schedule")
+    parser.add_argument("--daemon", action="store_true", help="Run continuously: an incremental sweep every SCAN_INTERVAL_HOURS, a full resweep every FULL_RESWEEP_EVERY_DAYS days (TASKS.md §T78)")
     parser.add_argument("--allow-captcha", action="store_true",
                         help="Allow interactive anti-bot challenges to block and wait for a human ack (otherwise they are treated as blocked). Default: ALLOW_INTERACTIVE_CAPTCHA env.")
     parser.add_argument("--prune", action="store_true",
                         help="Run the retention cleanup once (old listings, price/view rows, scan runs, triage dumps) and exit")
+    parser.add_argument("--watchlist", action="store_true",
+                        help="Run one watchlist pass (re-read every saved listing's own page, per item) and exit (TASKS.md §T82)")
 
     args = parser.parse_args()
 
-    if args.prune:
+    if args.watchlist:
+        # The manual equivalent of the daemon's scheduled pass: one bounded set of
+        # per-item checks, not a sweep. Handy for proving the pass against live pages.
+        outcome = asyncio.run(run_watchlist_pass_safely())
+        print(f"[WATCHLIST] done: {outcome}")
+    elif args.prune:
         # Manual trigger for the same pass the API boot and the daemon run (TASKS.md §T15).
         removed = run_retention_safely()
         if removed is not None:

@@ -63,6 +63,29 @@ NOTIFIER_RULES_DDL = """
     );
 """
 
+# The watchlist (§T82), declared here for the same reason: one shape, two readers.
+#
+# Why a table and not the browser's `localStorage` list it replaces: the old key held
+# **row ids** (`be-12`) and died with the browser profile, so a saved listing could not be
+# matched once it left the loaded page. `item_key` is the one identifier stable across
+# rescans (a row id is not: the same listing gets a new `listings.id` after a retention
+# prune), so it is the key here. `last_price` / `last_checked_at` are the rescan's memory,
+# and `missed_checks` is the removal evidence --- see `python_app/watchlist.py` for the rule
+# that a single miss is never a removal.
+WATCHLIST_DDL = """
+    CREATE TABLE IF NOT EXISTS watchlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_key TEXT UNIQUE NOT NULL,
+        platform TEXT NOT NULL,
+        added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        last_checked_at DATETIME,
+        last_price INTEGER,
+        last_seen_at DATETIME,
+        missed_checks INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1
+    );
+"""
+
 NOTIFIER_LOG_DDL = """
     CREATE TABLE IF NOT EXISTS notifier_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,8 +112,35 @@ NOTIFIER_LOG_DDL = """
 """
 
 
+class ClosingConnection(sqlite3.Connection):
+    """A connection whose `with` block **closes** it, not just commits.
+
+    sqlite3's own `Connection.__exit__` only commits/rolls back; it never closes, so
+    every `with get_connection() as conn:` in this module leaked the three file
+    descriptors `journal_mode=WAL` opens (db + `-wal` + `-shm`). The leak was invisible
+    for years and only bit the pytest suite, where hundreds of throwaway DBs are built
+    in one process: at the default `ulimit -n` of 1024 a full run died with
+    `sqlite3.OperationalError: unable to open database file` on a path that existed.
+    Measured on this tree 2026-11-24: fds ratcheted 13 -> 892 across one suite run and
+    never came back down.
+
+    Fixed here rather than at the ~70 call sites because that is where the two things
+    this code already means by `with` (commit on the way out) and what it needs (release
+    the handle) coincide. `close()` is idempotent, so a caller that also closes
+    explicitly (`compact_database()`, `brand_scan_summary()`) is unaffected, and a caller
+    that keeps the connection open past the block would already have been holding a
+    committed-and-untouched handle.
+    """
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(DB_PATH), factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
@@ -111,6 +161,10 @@ def init_db():
             aliases TEXT,
             notes TEXT,
             is_active INTEGER DEFAULT 1,
+            deleted_at DATETIME,
+            target_url_overrides TEXT,
+            platforms TEXT,
+            parent_id INTEGER REFERENCES brands(id) ON DELETE SET NULL,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -122,6 +176,7 @@ def init_db():
             url TEXT UNIQUE NOT NULL,
             sort_mode TEXT DEFAULT 'date',
             category_id TEXT,
+            source TEXT,
             is_active INTEGER DEFAULT 1,
             last_scanned_at DATETIME,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -196,11 +251,74 @@ def init_db():
                 conn.execute(ddl)
 
         # Brands gained a free-form alias list (spellings a listing title uses that
-        # no rule can derive). Relevance gating
+        # no rule can derive: a glued slug, a short form, a two-word umbrella). Gating
         # in scrapers/rakuten.py reads it; bookmarks_parser.py seeds it.
         brand_cols = [r["name"] for r in conn.execute("PRAGMA table_info(brands)")]
         if "aliases" not in brand_cols:
             conn.execute("ALTER TABLE brands ADD COLUMN aliases TEXT")
+
+        # The brand catalogue becomes the user's, not Python's (TASKS.md §T73). Three
+        # idempotent columns, so a live `tracker_data` volume upgrades on the next boot
+        # with no wipe and no re-seed:
+        #
+        # - `deleted_at` is the tombstone. §T73 had to choose between this and "only seed
+        #   when the table is empty"; the tombstone wins because *the row has to keep
+        #   existing* for two readers that hold its id: `targets.brand_id` (an FK) and
+        #   `listings.brand_name` (matched by name, §T40/§T52). A hard delete would have
+        #   to guess what to do with both. A tombstone also lets `parse_and_seed()` tell
+        #   "the user removed this" from "this build has never seen it", which the
+        #   seed-only-when-empty rule cannot express once one brand has been added by hand.
+        # - `target_url_overrides` is the per-platform URL escape hatch (acceptance (d)):
+        #   a JSON object `{"mercari": "https://jp.mercari.com/search?brand_id=6981"}`, for
+        #   the platform whose target no rule can derive. Stored here, read by
+        #   `bookmarks_parser.derive_brand_targets()`, served by the brands API.
+        if "deleted_at" not in brand_cols:
+            conn.execute("ALTER TABLE brands ADD COLUMN deleted_at DATETIME")
+        if "target_url_overrides" not in brand_cols:
+            conn.execute("ALTER TABLE brands ADD COLUMN target_url_overrides TEXT")
+
+        # `platforms` is the set of platforms this brand is scanned on (§T80), stored as
+        # JSON text (`["mercari"]`) for the same reason `target_url_overrides` is: a new
+        # platform is not a migration. **NULL means "every platform"**, which is what makes
+        # this backwards-compatible with every row written before §T80 and with the seeder's
+        # call shape — a row that has never been given a subset derives all eight, exactly as
+        # it did, and the `test_omitting_platforms_still_derives_all_eight` case pins that.
+        if "platforms" not in brand_cols:
+            conn.execute("ALTER TABLE brands ADD COLUMN platforms TEXT")
+
+        # `parent_id` is the umbrella link (§T88): a *relationship between brand rows*,
+        # deliberately beside the alias list rather than instead of it. An alias is what
+        # the MATCHER reads (§T70/T87, untouched here); this column is what a USER can
+        # see and manage — "this sub-label belongs to that house", "this row has 3 children".
+        #
+        # **Nullable, and `NULL` means root.** Every row written before this card gets
+        # `NULL`, which is why the migration is a no-op for the 51 live brands and why a
+        # missing `parent_id` is indistinguishable from today.
+        #
+        # **`ON DELETE SET NULL` is declared and is not the whole story:** §T73's delete
+        # is a TOMBSTONE (`UPDATE … SET deleted_at`), so the foreign key's action never
+        # fires. `soft_delete_brand()` therefore detaches its children explicitly, and
+        # `brand_deletion_impact()` reports how many it will — see those two functions.
+        #
+        # **One level only.** A brand with a parent cannot itself be a parent. That is a
+        # guard in `set_brand_parent()` (the single write path both routes call), not a
+        # `CHECK`, because SQLite's `ALTER TABLE … ADD COLUMN` cannot add a table-level
+        # `CHECK (parent_id <> id)` to an existing table — and a constraint that only
+        # exists on a fresh install is worse than an enforced guard.
+        if "parent_id" not in brand_cols:
+            conn.execute(
+                "ALTER TABLE brands ADD COLUMN parent_id INTEGER "
+                "REFERENCES brands(id) ON DELETE SET NULL"
+            )
+
+        # `targets.source` records who wrote a row -- `seed` (the catalogue seeder),
+        # `brand_api` (POST/PATCH `/api/brands`) or NULL (a hand-curated bookmark).
+        # It is what makes DELETE able to answer "these 6 targets are this brand's
+        # derived ones" without guessing from label text, and what keeps a curated
+        # bookmark URL out of a brand's edit/re-derive path.
+        target_cols = [r["name"] for r in conn.execute("PRAGMA table_info(targets)")]
+        if "source" not in target_cols:
+            conn.execute("ALTER TABLE targets ADD COLUMN source TEXT")
 
         # `scan_runs` gained one row per platform per sweep (§T30): the sweep's own row
         # keeps `sweep_id IS NULL` and each platform row points at it. Idempotent, so an
@@ -208,6 +326,14 @@ def init_db():
         run_cols = [r["name"] for r in conn.execute("PRAGMA table_info(scan_runs)")]
         if "sweep_id" not in run_cols:
             conn.execute("ALTER TABLE scan_runs ADD COLUMN sweep_id INTEGER")
+        # `kind` records whether a sweep was the cheap one (`incremental`, the §T13.5
+        # known-key stop) or the exhaustive one (`full`, every page re-read). The
+        # daemon's §T78 cadence is a COUNT of sweeps between full ones, so it is read
+        # back from here rather than held in the process: a restart must not reset the
+        # count (which would make every boot's first sweep full) nor lose it. A row
+        # written before this column existed has NULL, and NULL counts as "not full".
+        if "kind" not in run_cols:
+            conn.execute("ALTER TABLE scan_runs ADD COLUMN kind TEXT")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_listings_posted_at ON listings(posted_at)")
@@ -217,6 +343,15 @@ def init_db():
         # fresh database never needs the FX fetch (`update_exchange_rate`) to have
         # run before a channel config can be saved.
         conn.execute(APP_SETTINGS_DDL)
+
+        # The watchlist (§T82). `CREATE TABLE IF NOT EXISTS`, so an existing `tracker_data`
+        # volume gains it on the next boot with no wipe; the index is what makes the
+        # per-item pass ("the N active watches, oldest checked first") a cheap query.
+        conn.execute(WATCHLIST_DDL)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_watchlist_active "
+            "ON watchlist(is_active, last_checked_at)"
+        )
 
         # The rules engine (§T18). Both are `CREATE TABLE IF NOT EXISTS`, so an existing
         # `tracker_data` volume gains them on the next boot with no wipe and no separate
@@ -247,8 +382,25 @@ def seed_sample_listings_if_empty(conn: sqlite3.Connection):
 def upsert_brand(name: str, japanese_name: str = "", mercari_brand_ids: str = "", 
                  default_category_id: str = "", keyword: str = "", 
                  exclude_keywords: str = "", notes: str = "",
-                 aliases: str = "") -> int:
+                 aliases: str = "", resurrect: bool = False) -> int:
+    """Insert a brand, or update one already on file, and return its id.
+
+    `resurrect=False` is the §T73 rule that makes the table authoritative: an
+    `ON CONFLICT(name)` update **never clears a tombstone**, so re-running
+    `bookmarks_parser.parse_and_seed()` cannot bring back a brand the user deleted.
+    Only an explicit `POST /api/brands` (`resurrect=True`) revives one, which is why
+    the flag exists rather than the tombstone simply being ignored.
+
+    Returns 0 when the name is tombstoned and `resurrect` is False, so a caller can
+    tell "written" from "deliberately skipped" without a second read. Ids are never
+    reused: the row keeps its id, so `targets.brand_id` stays valid either way.
+    """
     with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, deleted_at FROM brands WHERE name = ?", (name,)
+        ).fetchone()
+        if row is not None and row["deleted_at"] and not resurrect:
+            return 0
         cursor = conn.execute("""
             INSERT INTO brands (name, japanese_name, mercari_brand_ids, default_category_id, keyword, exclude_keywords, notes, aliases)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -259,25 +411,35 @@ def upsert_brand(name: str, japanese_name: str = "", mercari_brand_ids: str = ""
                 keyword = CASE WHEN excluded.keyword != '' THEN excluded.keyword ELSE keyword END,
                 exclude_keywords = CASE WHEN excluded.exclude_keywords != '' THEN excluded.exclude_keywords ELSE exclude_keywords END,
                 aliases = CASE WHEN excluded.aliases != '' THEN excluded.aliases ELSE aliases END,
-                notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE notes END
+                notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE notes END,
+                deleted_at = CASE WHEN ? THEN NULL ELSE deleted_at END
             RETURNING id;
-        """, (name, japanese_name, mercari_brand_ids, default_category_id, keyword, exclude_keywords, notes, aliases))
-        row = cursor.fetchone()
-        return row[0] if row else 0
+        """, (name, japanese_name, mercari_brand_ids, default_category_id, keyword,
+              exclude_keywords, notes, aliases, 1 if resurrect else 0))
+        result = cursor.fetchone()
+        return result[0] if result else 0
 
 def upsert_target(url: str, platform: str, label: str, brand_id: Optional[int] = None, 
-                  sort_mode: str = "date", category_id: str = "") -> int:
+                  sort_mode: str = "date", category_id: str = "",
+                  source: Optional[str] = None) -> int:
+    """Insert or refresh one scrape target by URL; returns its id.
+
+    `source` names the writer (§T73): `seed`, `brand_api`, or `None` for the
+    hand-curated bookmark rows. `brand_id` stays `COALESCE`-protected so a re-seed
+    never un-resolves a target a user's edit has already bound to a brand.
+    """
     with get_connection() as conn:
         cursor = conn.execute("""
-            INSERT INTO targets (url, platform, label, brand_id, sort_mode, category_id)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO targets (url, platform, label, brand_id, sort_mode, category_id, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(url) DO UPDATE SET
                 label = excluded.label,
                 brand_id = COALESCE(excluded.brand_id, brand_id),
                 sort_mode = excluded.sort_mode,
-                category_id = excluded.category_id
+                category_id = excluded.category_id,
+                source = COALESCE(excluded.source, source)
             RETURNING id;
-        """, (url, platform, label, brand_id, sort_mode, category_id))
+        """, (url, platform, label, brand_id, sort_mode, category_id, source))
         row = cursor.fetchone()
         return row[0] if row else 0
 
@@ -358,13 +520,243 @@ def upsert_listing(item_key: str, platform: str, brand_name: str, title: str,
 
     return result
 
-def get_brands(only_active: bool = True) -> List[Dict[str, Any]]:
+def _brand_platforms(row: Dict[str, Any] | None) -> list:
+    """`brands.platforms` as a list of platform names (§T80).
+
+    **`[]` (an empty list) means "every platform"** — the same meaning the stored
+    `NULL` has, and it is a return value a caller can iterate without a `None` check.
+    A row written before §T80, or by the seeder, carries `NULL` and therefore scans all
+    eight platforms: that is the "omitting `platforms` behaves exactly as today"
+    guarantee, held at the storage layer rather than in each caller.
+
+    Unparseable or unknown values degrade to `{}`/dropped names, for exactly the reason
+    `_brand_overrides()` does: one hand-edited row must not break the catalogue listing.
+    """
+    raw = (row or {}).get("platforms")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if isinstance(parsed, str):
+        parsed = [parsed]
+    if not isinstance(parsed, (list, tuple, set)):
+        return []
+    known = {str(name).strip().lower() for name in parsed if str(name or "").strip()}
+    # Ordered by the one platform vocabulary (`bookmarks_parser.PLATFORMS`) so a stored
+    # set and a derived set print identically, and so a platform this build does not know
+    # is dropped rather than inventing a ninth name. Imported here, not at module level:
+    # `bookmarks_parser` imports this module, so a top-level import would be circular.
+    from bookmarks_parser import PLATFORMS  # noqa: PLC0415  (deliberate, see above)
+
+    return [platform for platform in PLATFORMS if platform in known]
+
+
+def _brand_overrides(row: Dict[str, Any] | None) -> Dict[str, str]:
+    """`brands.target_url_overrides` as `{platform: url}` (§T73).
+
+    Stored as JSON text so a new platform is not a migration. Anything unparseable
+    degrades to `{}` for the same reason `get_notifier_rules()` does: one hand-edited
+    row must not break the whole catalogue listing.
+    """
+    raw = (row or {}).get("target_url_overrides")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        str(key).strip().lower(): str(value).strip()
+        for key, value in parsed.items()
+        if str(key).strip() and str(value or "").strip()
+    }
+
+
+def get_brands(only_active: bool = True, include_deleted: bool = False) -> List[Dict[str, Any]]:
+    """Brand rows, oldest-defined order replaced by name, deleted ones excluded by default.
+
+    `include_deleted=True` is for the diagnostics tools and for a re-seed that needs to
+    see the tombstones (`bookmarks_parser.parse_and_seed()`), never for a caller that is
+    going to show the list to a user — §T73's whole point is that a deleted brand stays
+    deleted, so the default read path must not serve it. The column is exposed as
+    `deleted` (a bool) as well as `deleted_at`, so a JSON client does not have to know
+    how a tombstone is spelled.
+
+    §T88 adds the family fields (`parent_id` is the column; `parent_name` and
+    `child_count` are derived here). **Two aggregate queries for the whole list**, never
+    one per row: the Brands page renders ~50 rows and must not become 50 extra
+    statements, which is the same rule `get_brands_with_counts()` already follows.
+    """
     with get_connection() as conn:
         query = "SELECT * FROM brands"
+        clauses = []
         if only_active:
-            query += " WHERE is_active = 1"
+            clauses.append("is_active = 1")
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY name ASC"
-        return [dict(r) for r in conn.execute(query).fetchall()]
+        rows = [dict(r) for r in conn.execute(query).fetchall()]
+        _attach_families(rows, conn)
+    for row in rows:
+        row["deleted"] = bool(row.get("deleted_at"))
+        row["target_url_overrides"] = _brand_overrides(row)
+        row["platforms"] = _brand_platforms(row)
+    return rows
+
+
+def _attach_families(brands: List[Dict[str, Any]], conn: sqlite3.Connection) -> None:
+    """Fill `parent_name` and `child_count` on every row of one brand list (§T88).
+
+    `child_count` is **direct** children only, and that is a decision, not an oversight:
+    nesting is one level (§T88's pin), so a number that needed recursion would describe a
+    shape this catalogue cannot hold.
+
+    It counts children the catalogue **still carries** (`deleted_at IS NULL`), because the
+    Brands page renders that same set — a count of 3 with two rows visible would be the
+    §T68 plausible-but-wrong number in miniature. A tombstoned child keeps its
+    `parent_id` on purpose: reviving it must restore the family it was in rather than
+    silently promote it to a root, and `parent_name` resolves from every row (tombstones
+    included) so the field never reads blank for a row that has one.
+    """
+    if not brands:
+        return
+    names = {
+        int(r["id"]): r["name"]
+        for r in conn.execute("SELECT id, name FROM brands").fetchall()
+    }
+    counts = {
+        int(r["parent_id"]): int(r["n"] or 0)
+        for r in conn.execute(
+            "SELECT parent_id, COUNT(*) AS n FROM brands "
+            "WHERE parent_id IS NOT NULL AND deleted_at IS NULL GROUP BY parent_id"
+        ).fetchall()
+    }
+    for brand in brands:
+        parent_id = brand.get("parent_id")
+        brand["parent_name"] = names.get(int(parent_id)) if parent_id else None
+        brand["child_count"] = counts.get(int(brand["id"]), 0) if brand.get("id") else 0
+
+
+def count_brand_children(brand_id: int, include_deleted: bool = False) -> int:
+    """Direct children of one brand — the number `DELETE` reports and `child_count` shows.
+
+    `include_deleted=False` (the default, and what the Brands page renders) counts only
+    the children the catalogue still carries. `include_deleted=True` is the DELETE path's
+    question — "is there anything still pointing at this row that needs detaching" — and
+    the two differ on purpose: a tombstoned child is already off the page, so a `child_count`
+    of 0 beside two detached rows is correct, while a delete that skipped it would leave a
+    tombstone pointing at a tombstone for ever (§T88's *one level* has to stay true).
+    """
+    if not brand_id:
+        return 0
+    query = "SELECT COUNT(*) AS n FROM brands WHERE parent_id = ?"
+    if not include_deleted:
+        query += " AND deleted_at IS NULL"
+    with get_connection() as conn:
+        row = conn.execute(query, (brand_id,)).fetchone()
+    return int(row["n"] or 0)
+
+
+def brand_parent_error(brand_id: int, parent_id: Optional[int]) -> str:
+    """Why `parent_id` may not be this brand's parent — or `""` when it may (§T88).
+
+    One validator, three callers (`set_brand_parent()`, `POST` and `PATCH`), so a rule
+    cannot hold on one route and not the other. The refusals are the card's own words: a
+    brand is not **its own parent**, a **deleted** row is not a parent, and nesting is
+    **one level only** — which has two halves, and both are about the ROW AT DEPTH 1:
+
+    * the proposed parent must itself be a root (`parent.parent_id IS NULL`), or the
+      child would sit at depth 2;
+    * the brand being pointed must have **no children of its own**, or it would be both
+      a child and a parent, which is the same depth-2 shape from the other side.
+
+    **Moving a child from one parent to another is allowed and always has been.** The
+    rule is about depth, not about how many times a row may change its parent — so an
+    already-attached brand may be re-pointed, and `brand_id=0` (a brand being created,
+    which has neither a parent nor children yet) passes both checks. Refusing the move
+    would have made the picker un-editable and is not what "one level" means.
+
+    Returning a sentence rather than raising keeps the route able to answer with the
+    §T73 `{error, ...}` body without a second copy of the wording; `set_brand_parent()`
+    turns a non-empty answer into a `ValueError` so a tool script that skips the route
+    is refused too.
+    """
+    if parent_id is None:
+        return ""
+    parent = get_brand(int(parent_id), include_deleted=True)
+    if parent is None:
+        return f"There is no brand with id {parent_id}."
+    if int(parent["id"]) == int(brand_id or 0):
+        return "A brand cannot be its own parent."
+    if parent.get("deleted"):
+        return f"'{parent['name']}' is deleted, so it cannot be a parent."
+    if parent.get("parent_id"):
+        return (
+            f"'{parent['name']}' already belongs to "
+            f"'{parent.get('parent_name') or parent['parent_id']}', and nesting is one "
+            "level only — a child cannot be a parent."
+        )
+    me = get_brand(int(brand_id), include_deleted=True) if brand_id else None
+    if me is not None and count_brand_children(int(me["id"]), include_deleted=True) > 0:
+        return (
+            f"'{me['name']}' has children, and nesting is one level only — a parent "
+            "cannot itself be given a parent."
+        )
+    return ""
+
+
+def set_brand_parent(brand_id: int, parent_id: Optional[int]) -> Dict[str, Any]:
+    """Point one brand at its umbrella parent, or detach it with `None` (§T88).
+
+    **The single write path both routes use**, so `POST` and `PATCH` cannot enforce
+    different rules. `brand_parent_error()` is the whole guard: `NULL` always means
+    *root*, and it is always allowed — detaching is how a child is moved or freed, so
+    it can never be the thing that creates a cycle.
+
+    Raises `ValueError` (the error's own sentence) rather than returning a flag, because
+    a caller that ignored a `False` would have written nothing and believed it had.
+    Returns the brand row afterwards, decoded the way every §T73/§T88 reader expects —
+    `parent_name` and `child_count` included, so a route has nothing left to look up.
+    """
+    me = get_brand(int(brand_id), include_deleted=True) if brand_id else None
+    if me is None:
+        raise ValueError(f"There is no brand with id {brand_id}.")
+    target = None if parent_id in (None, "") else int(parent_id)
+    problem = brand_parent_error(int(brand_id), target)
+    if problem:
+        raise ValueError(problem)
+    with get_connection() as conn:
+        conn.execute("UPDATE brands SET parent_id = ? WHERE id = ?", (target, brand_id))
+    stored = get_brand(int(brand_id), include_deleted=True)
+    return stored or {}
+
+
+def detach_brand_children(brand_id: int) -> int:
+    """Cut every child's `parent_id` to `NULL`; returns how many rows were detached.
+
+    **This is the write `ON DELETE SET NULL` cannot do.** The column carries the clause —
+    it is honest documentation of the intent and it protects a `DELETE FROM brands` — but
+    §T73's delete is a TOMBSTONE (`UPDATE … SET deleted_at`), which fires no foreign-key
+    action at all. So the detach is explicit, and it is the same statement the DELETE
+    route reports a count from.
+
+    Children that are themselves tombstoned are detached too: leaving one pointing at a
+    tombstoned parent would keep a family edge alive between two rows nobody can see, and
+    the next `parent_name` lookup would name a brand the page no longer lists.
+    """
+    if not brand_id:
+        return 0
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE brands SET parent_id = NULL WHERE parent_id = ?", (brand_id,)
+        )
+        return cursor.rowcount
 
 def get_targets(platform: Optional[str] = None, only_active: bool = True) -> List[Dict[str, Any]]:
     with get_connection() as conn:
@@ -389,7 +781,561 @@ def _normalise_platform_filter(platforms: Optional[Iterable[str]]) -> List[str]:
     return sorted({name.strip().lower() for name in (platforms or []) if name and name.strip()})
 
 
-def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform: Optional[str] = None, days: Optional[int] = None, per_platform_limit: Optional[int] = None, exclude_platforms: Optional[Iterable[str]] = None, offset: int = 0) -> List[Dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# The brand catalogue as a table the user owns (TASKS.md §T73)
+#
+# `MASTER_CATALOG` in `bookmarks_parser.py` is the SEED for a fresh install; after the
+# first run `brands` is authoritative. These helpers are the whole write path the
+# `/api/brands` routes use, kept here rather than in `app.py` so the SQL stays in one
+# module and so a `python_app/tools/` script can call the same code.
+# ---------------------------------------------------------------------------
+
+
+def get_brand(brand_id: int, include_deleted: bool = False) -> Optional[Dict[str, Any]]:
+    """One brand by id, with `deleted`, `target_url_overrides` and `platforms` decoded."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM brands WHERE id = ?", (brand_id,)).fetchone()
+    return _brand_row(row, include_deleted=include_deleted)
+
+
+def _brand_row(row: Any, include_deleted: bool = True) -> Optional[Dict[str, Any]]:
+    """Decode one `brands` row the way every §T73/§T80/§T88 reader expects it."""
+    if row is None:
+        return None
+    brand = dict(row)
+    brand["deleted"] = bool(brand.get("deleted_at"))
+    brand["target_url_overrides"] = _brand_overrides(brand)
+    # `[]` = every platform (§T80). Decoded here rather than in each route so the
+    # derivation, the preview and the form all read one shape.
+    brand["platforms"] = _brand_platforms(brand)
+    # §T88: one row still needs its family fields, and a single-row read is cheaper as
+    # two lookups than as a second pass over the whole table. `_attach_families()` is the
+    # list shape of the same rule — the two must not disagree about what a child is.
+    # Its own `with` block, so the connection is released (`ClosingConnection`'s contract).
+    with get_connection() as families:
+        _attach_families([brand], families)
+    if brand["deleted"] and not include_deleted:
+        return None
+    return brand
+
+
+def find_brand_by_name(name: str, include_deleted: bool = True) -> Optional[Dict[str, Any]]:
+    """Case-insensitive lookup, tombstones included by default (that is the point).
+
+    `brands.name` is UNIQUE and case-sensitive in SQLite, so `brandx` and `Brandx`
+    would otherwise be two rows — the §T40 lesson (`Mihara Yasuhiro` and
+    `mihara yasuhiro` are one brand to a user).
+    """
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return None
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM brands WHERE lower(name) = lower(?)", (cleaned,)
+        ).fetchone()
+    return _brand_row(row, include_deleted=include_deleted)
+
+
+def count_brand_listings(name: str) -> int:
+    """How many stored listings are filed under this brand (§T73 acceptance (b)).
+
+    A *contains* match on `brand_name`, deliberately the same predicate §T40's
+    `?brand=` filter uses (`_brand_clause`), so the number a DELETE reports is the
+    number the feed shows for that brand. A delete never removes these rows: a row's
+    brand is a label on a stored listing (§T52), not a foreign key, so removing the
+    catalogue row must not remove history.
+    """
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return 0
+    params: List[Any] = []
+    clause = _brand_clause("brand_name", cleaned, params)
+    with get_connection() as conn:
+        row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM listings WHERE {clause}", params
+        ).fetchone()
+    return int(row["n"] or 0)
+
+
+def count_brand_targets(brand_id: int) -> int:
+    """Every target row bound to this brand, derived or curated."""
+    if not brand_id:
+        return 0
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM targets WHERE brand_id = ?", (brand_id,)
+        ).fetchone()
+    return int(row["n"] or 0)
+
+
+def brand_with_counts(brand: Dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    """A brand row plus `target_count` and `listing_count` (§T73 acceptance (b)).
+
+    One connection when called in a loop (`get_brands_with_counts`), so listing N
+    brands is two statements, not 2N.
+    """
+    enriched = dict(brand)
+    brand_id = enriched.get("id")
+    name = enriched.get("name") or ""
+    params: List[Any] = []
+    clause = _brand_clause("brand_name", name, params) if name else "0"
+    if conn is not None:
+        targets = conn.execute(
+            "SELECT COUNT(*) AS n FROM targets WHERE brand_id = ?", (brand_id,)
+        ).fetchone()["n"]
+        listings = conn.execute(
+            f"SELECT COUNT(*) AS n FROM listings WHERE {clause}", params
+        ).fetchone()["n"]
+    else:
+        targets = count_brand_targets(int(brand_id or 0))
+        listings = count_brand_listings(name)
+    enriched["target_count"] = int(targets or 0)
+    enriched["listing_count"] = int(listings or 0)
+    return enriched
+
+
+def brand_scan_summary(brand_id: int,
+                       conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    """What a brand's `targets` rows say about its pulls (TASKS.md §T85).
+
+    `last_scanned_at` is `MAX(targets.last_scanned_at)` over this brand's rows — the newest
+    moment any of its targets was actually visited, which is the only per-brand pull time
+    the worker records (`mark_targets_scanned()`). It is `NULL` for a brand never pulled.
+
+    `scannable_target_count` is what a manual pull would iterate: active rows minus the
+    parked platforms (§T10) — `run_scan()`'s own `get_targets(only_active=True)` +
+    `scannable_targets()` pair, so the number under the button cannot promise a scan the
+    worker would not run. `scanned_target_count` is how many of them carry a stamp.
+
+    Read-only, two integers and a timestamp, one statement — `GET /api/brands` serves this
+    for every row, so it must not become a query per target.
+    """
+    summary: Dict[str, Any] = {
+        "last_scanned_at": None,
+        "scanned_target_count": 0,
+        "scannable_target_count": 0,
+        "scannable_platforms": [],
+    }
+    if not brand_id:
+        return summary
+    from config import is_platform_disabled  # circular import, see `set_brand_platforms`
+
+    # One statement: the newest stamp plus, per active platform, how many rows it has. The
+    # parked-platform subtraction then happens in Python, from the same `config` predicate
+    # `worker.scannable_targets()` uses, so the number under the button and the number the
+    # scan iterates cannot disagree.
+    query = """
+        SELECT platform, COUNT(*) AS active,
+               SUM(CASE WHEN last_scanned_at IS NOT NULL THEN 1 ELSE 0 END) AS stamped,
+               MAX(last_scanned_at) AS last_scanned_at
+        FROM targets WHERE brand_id = ? AND is_active = 1
+        GROUP BY platform
+    """
+    if conn is not None:
+        rows = conn.execute(query, (brand_id,)).fetchall()
+    else:
+        with get_connection() as own:
+            rows = own.execute(query, (brand_id,)).fetchall()
+    scannable = sorted(
+        (r["platform"] or "").strip().lower()
+        for r in rows if r["platform"] and not is_platform_disabled(r["platform"])
+    )
+    summary["last_scanned_at"] = max(
+        (r["last_scanned_at"] for r in rows if r["last_scanned_at"]), default=None
+    )
+    summary["scanned_target_count"] = sum(int(r["stamped"] or 0) for r in rows)
+    summary["scannable_platforms"] = scannable
+    summary["scannable_target_count"] = sum(
+        int(r["active"] or 0) for r in rows
+        if r["platform"] and not is_platform_disabled(r["platform"])
+    )
+    return summary
+
+
+def get_brands_with_counts(only_active: bool = True) -> List[Dict[str, Any]]:
+    """`get_brands()` with both counts attached — the shape `GET /api/brands` serves.
+
+    §T85 adds the pull summary (`brand_scan_summary()`): `last_scanned_at`,
+    `scanned_target_count`, `scannable_target_count` and `scannable_platforms`. One
+    connection, two extra statements per brand, so the Brands page can say when a brand
+    was last pulled and what a Pull button would scan without a second round-trip.
+    """
+    brands = get_brands(only_active=only_active)
+    with get_connection() as conn:
+        rows = [brand_with_counts(brand, conn) for brand in brands]
+        for row in rows:
+            # Two statements per brand on ONE connection, so the aggregate is computed for
+            # every row visible in the list (including inactive ones) at list time.
+            row.update(_brand_scan_summary_with(conn, row.get("id")))
+        return rows
+
+
+def _brand_scan_summary_with(conn: sqlite3.Connection, brand_id: Any) -> Dict[str, Any]:
+    """`brand_scan_summary()` on an existing connection — the SQL lives in one place."""
+    return brand_scan_summary(int(brand_id or 0), conn=conn)
+
+
+def set_brand_overrides(brand_id: int, overrides: Dict[str, str]) -> Dict[str, str]:
+    """Store the per-platform URL overrides for one brand; returns what was stored.
+
+    `{}` clears the column (back to pure derivation). Kept as JSON text so a platform
+    added later needs no migration — the same choice `notifier_rules.knobs` made.
+    """
+    cleaned = {
+        str(platform).strip().lower(): str(url).strip()
+        for platform, url in (overrides or {}).items()
+        if str(platform or "").strip() and str(url or "").strip()
+    }
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE brands SET target_url_overrides = ? WHERE id = ?",
+            (json.dumps(cleaned, ensure_ascii=False) if cleaned else None, brand_id),
+        )
+    return cleaned
+
+
+def set_brand_platforms(brand_id: int, platforms) -> list:
+    """Store the platforms this brand is scanned on; returns the stored list (§T80).
+
+    **`None` means "no subset" and stores `NULL`**, which every reader decodes as "all
+    platforms" — the same value a row written before this card has. That is the whole
+    reversibility story for the "absent, not deactivated" decision below: a brand can be
+    narrowed and then widened again by sending `platforms: null`, and it comes back with
+    its full set with no target resurrection problem because:
+
+    * narrowing DELETES the managed targets for the platforms that were turned off
+      (`remove_stale_brand_targets()`, called by the route), so the Targets list stops
+      showing rows that can never yield;
+    * widening re-derives them, and `upsert_target()` is keyed on the URL, so a target
+      that comes back with the same URL is the same row with the same id. The only thing
+      that widened-then-narrowed-then-widened loses is `last_scanned_at` on the platforms
+      that were off in between, which is honest: they were not scanned.
+
+    An EMPTY list is also stored as `NULL`, deliberately: "scanned on no platform" and
+    "not narrowed" would otherwise be two different spellings of the same JSON that
+    behave differently. A brand with no platforms at all is what `is_active = 0` is for,
+    and the route refuses the empty list rather than inventing a third state.
+    """
+    cleaned: list = []
+    if platforms is not None:
+        from bookmarks_parser import normalise_platforms  # circular import, see above
+
+        cleaned = normalise_platforms(platforms)
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE brands SET platforms = ? WHERE id = ?",
+            (json.dumps(cleaned, ensure_ascii=False) if cleaned else None, brand_id),
+        )
+    return cleaned
+
+
+def set_brand_active(brand_id: int, is_active: bool) -> bool:
+    """Flip `brands.is_active`; returns whether a row was touched."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE brands SET is_active = ? WHERE id = ?",
+            (1 if is_active else 0, brand_id),
+        )
+        return cursor.rowcount > 0
+
+
+def soft_delete_brand(brand_id: int) -> bool:
+    """Tombstone a brand — the row stays, `deleted_at` is stamped (§T73).
+
+    Not a `DELETE FROM brands`: `targets.brand_id` is a foreign key and
+    `listings.brand_name` is matched by name (§T52/T70), so the row has to keep
+    existing for both readers. Also flips `is_active = 0`, so a reader that only knows
+    about the older column is *also* protected from resurrecting it.
+
+    **§T88: a tombstoned parent detaches its children in the same call.** The column is
+    declared `ON DELETE SET NULL`, but a tombstone is an `UPDATE`, so no foreign-key action
+    fires and the detach has to be an explicit statement. Doing it here (rather than in the
+    route) means every caller — the route and a tool script alike — cannot tombstone a
+    parent and leave a family pointing at it. `detach_brand_children()` is idempotent, so a
+    second DELETE detaches nothing and reports 0 (see `brand_deletion_impact()`).
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE brands SET deleted_at = ?, is_active = 0 "
+            "WHERE id = ? AND deleted_at IS NULL",
+            (_utc_stamp(), brand_id),
+        )
+        deleted = cursor.rowcount > 0
+    # Outside the `if`: a row already tombstoned by an older build can still have live
+    # children, and that is exactly the state this card must not leave behind.
+    detach_brand_children(brand_id)
+    return deleted
+
+
+def delete_brand_targets(brand_id: int, sources: Optional[Iterable[str]] = None) -> int:
+    """Remove this brand's target rows; returns how many were deleted.
+
+    `sources` narrows the deletion: `("brand_api",)` removes only the rows the API
+    derived, leaving a hand-curated bookmark target alone. `None` removes every target
+    bound to the brand, which is what `DELETE /api/brands/{id}?delete_targets=true`
+    asks for.
+    """
+    if not brand_id:
+        return 0
+    query = "DELETE FROM targets WHERE brand_id = ?"
+    params: List[Any] = [brand_id]
+    wanted = [str(s).strip().lower() for s in (sources or []) if str(s or "").strip()]
+    if wanted:
+        query += f" AND source IN ({','.join('?' * len(wanted))})"
+        params.extend(wanted)
+    with get_connection() as conn:
+        cursor = conn.execute(query, params)
+        return cursor.rowcount
+
+
+def delete_listings_by_brand(name: str) -> int:
+    """Remove the stored listings filed under a brand; returns how many were deleted.
+
+    **Only** `DELETE /api/brands/{id}?delete_listings=true` calls this, and it never
+    runs by default: a listings row is history (§T52's whole point is that a row's
+    `brand_name` is a label, not a foreign key), so deleting it is a purge, not a
+    catalogue edit. Kept here rather than in `app.py` so the tab order of the writes is
+    obvious: the listing's `price_history` rows go with it by the FK's own cascade.
+    """
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return 0
+    params: List[Any] = []
+    clause = _brand_clause("brand_name", cleaned, params)
+    with get_connection() as conn:
+        cursor = conn.execute(f"DELETE FROM listings WHERE {clause}", params)
+        return cursor.rowcount
+
+
+def brand_deletion_impact(brand_id: int) -> Dict[str, Any]:
+    """What `DELETE /api/brands/{id}` would affect, computed **before** it acts.
+
+    Every number here is a read. §T73's hard constraint is that a delete must say how
+    many targets *and* listings it touches before doing anything, so this is the one
+    place those counts are derived — the `DELETE` route answers with the same dict, so
+    the preview and the effect cannot disagree.
+
+    §T88 adds `children`: the direct children a delete would **detach**, never delete. It
+    is `include_deleted=True` on purpose — the question here is "how many rows would this
+    leave pointing at a tombstone", and a tombstoned child still holds a `parent_id` that
+    has to be cut. The count is the DELETE's own honesty number, so it is derived from the
+    same predicate the detach uses (`parent_id = ?`), not from what the page happens to
+    render.
+    """
+    brand = get_brand(brand_id, include_deleted=True)
+    if brand is None:
+        return {}
+    derived = 0
+    curated = 0
+    with get_connection() as conn:
+        for row in conn.execute(
+            "SELECT COALESCE(source, '') AS source, COUNT(*) AS n "
+            "FROM targets WHERE brand_id = ? GROUP BY COALESCE(source, '')",
+            (brand_id,),
+        ).fetchall():
+            if row["source"] in ("brand_api", "seed"):
+                derived += int(row["n"])
+            else:
+                curated += int(row["n"])
+    return {
+        "brand": brand,
+        "targets": derived + curated,
+        "derived_targets": derived,
+        "curated_targets": curated,
+        "listings": count_brand_listings(brand["name"]),
+        # §T88: detached, never deleted. Read before the tombstone, so a dry run and a
+        # real delete answer the same number and a second DELETE answers 0 (the detach
+        # has already happened).
+        "children": count_brand_children(brand_id, include_deleted=True),
+    }
+
+
+def _search_clause(q: Optional[str], params: List[Any]) -> str:
+    """The free-text search predicate for one query string; appends its parameters (§T83).
+
+    Returns `""` (no clause at all) for an absent, empty or whitespace-only term — clearing
+    the box must restore the unsearched feed, never match nothing.
+
+    **What it matches, and what it deliberately does not.** A case-insensitive *substring*
+    over `title` **and** `japanese_title` — the two fields the search box's own placeholder
+    names ("Search unified listings by title, Japanese keyword…"). It does **not** search
+    `brand_name`: choosing a brand is a *filter* (§T40's `?brand=`, with its alias and
+    umbrella handling), and folding it into the search would bypass that — a title search
+    that can only be narrowed by the brand pill, never widened by it.
+
+    **The folding decision is §T40's, made the same way:** `LIKE` in SQLite folds ASCII
+    case only, so `Mihara` and `MIHARA` are one term while `ミハラ` is an exact substring.
+    That is the right trade at this scale (52,223 rows in the measured window, §T59): every
+    Japanese character is a caseless case, so there is nothing to fold, and a term stored in
+    the exact spelling a user pastes from the page matches.
+
+    **The term's own `%` and `_` are neutralised** so a user typing `_` gets the underscore
+    they typed rather than SQL's single-wildcard — and `ESCAPE '\\'` makes the escape an
+    explicit part of the query rather than a reliance on an unspecified default.
+
+    **Why `LIKE` and not FTS5 (§T83, out of scope on purpose):** a leading `%` cannot seek an
+    index either way, so `LIKE` reads the rows it must read and nothing else — from the same
+    connection and the same WHERE as the row query, inside the one snapshot `COUNT(*)` and
+    `SELECT` already share. FTS5 would add a virtual table, a tokenizer that drops Japanese
+    text unless configured (`unicode61`), and a rebuild path kept in step with every
+    `upsert_listing()` — for a latency tens of thousands of rows do not justify.
+    """
+    term = (q or "").strip()
+    if not term:
+        return ""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    params.extend([pattern, pattern])
+    return (
+        "(title LIKE ? ESCAPE '\\' "
+        "OR COALESCE(japanese_title, '') LIKE ? ESCAPE '\\')"
+    )
+
+
+def _watchlist_clause(watched: bool, alias: str = "listings") -> str:
+    """The watchlist predicate for the feed, or `""` when the filter is off (§T82).
+
+    `EXISTS` rather than a join, because the feed query already has a `WHERE` that both of
+    its ranking branches share and a join would have to be repeated in each; `watchlist`
+    is UNIQUE on `item_key`, so `EXISTS` reads at most one row per listing.
+
+    `alias` is the table name the predicate is spliced into: both feed queries put their
+    `WHERE` inside `SELECT ... FROM listings {alias}`, so the column has to be named
+    through *that* alias (`l.item_key`) — naming the table directly is a "no such column"
+    inside the subquery. No bind parameters, so nothing is appended to the caller's list.
+
+    `is_active = 1` is deliberate: an item the rescan has declared removed stays saved (the
+    API still shows it) but is not "in the watchlist" as a *feed filter*, because a removed
+    listing is not a listing the user can browse to.
+    """
+    if not watched:
+        return ""
+    return (
+        f"EXISTS (SELECT 1 FROM watchlist w "
+        f"WHERE w.item_key = {alias}.item_key AND w.is_active = 1)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The feed's ORDER BY (§T93 part 3)
+# ---------------------------------------------------------------------------
+# The user report was *"for sorting, it seems to sort within in shown listings page and not
+# overall"*. It did: `src/App.tsx` ran the whole `sortBy` switch over the 600/1,200/2,000 rows
+# of the current page, after `/api/listings` had already chosen them, and the route had no sort
+# parameter at all. An order belongs to the query — the same way `?brand=` (§T40) and `?q=`
+# (§T83) are clauses of it — so the row the user asked for (the cheapest, the newest listed) can
+# be a row the first page never held.
+#
+# **`brand-roundrobin` is not in this table on purpose.** It is a page *composition* (rank each
+# brand's / platform's newest row first, §T23), not a row order: it lives in the `ROW_NUMBER()
+# OVER (PARTITION BY ...)` branch of `get_recent_listings()` and a comparator could not express
+# it. It is the default (`sort=None`) and the explicit `brand-roundrobin` both, so the parameter
+# cannot silently change who is on page 1.
+#
+# **`unseen-first` is not in this table either, and cannot be.** The seen state the UI uses is
+# `localStorage['jdf_seen_items']`, keyed by row id; the `viewed_items` table is written by the
+# card click but never read back (`GET /api/items/viewed` has no client caller). Ranking by
+# `viewed_items` here would order by a *different* set than the cards draw as seen — a truthful
+# database answer to a question the page is not asking. The mode therefore stays a client-side
+# re-order of the page, and `app.py` refuses it with a 400 that says so.
+
+#: A `posted_at` as a comparable UTC instant, or NULL when the row has none (`§T20`).
+#:
+#: The stored shapes are the capture paths' own: `YYYY/MM/DD` (the Mercari 出品日 reader and
+#: `_posted_at_from_epoch()`), `YYYY-MM-DD` with an optional time, and an ISO 8601 timestamp
+#: with an explicit zone. `julianday()` alone parses **only** the last two (measured: it answers
+#: NULL for `2026/11/23`), so the slashed form is rewritten first — otherwise two thirds of the
+#: dated rows would silently fall back to discovery time and the listed sort would quietly be
+#: `date-desc`.
+_LISTED_AT_SQL = (
+    "julianday(CASE"
+    " WHEN posted_at GLOB '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]*'"
+    " THEN replace(substr(posted_at, 1, 10), '/', '-') || substr(posted_at, 11)"
+    " ELSE posted_at END)"
+)
+
+#: The key `listed-desc` ranks on: the posted date when there is one, else `first_seen_at`.
+#:
+#: *Not* `COALESCE(listed_at, 0)`. §T20's rule — the one the client comparator implements — is
+#: that a blank posted date ranks **where the scan found the row**, not as ancient and not as
+#: new. So a dated row is compared on its date and an undated one on its discovery time in the
+#: same key space, and the direction does the honest thing on its own: with `DESC` an undated row
+#: ranks by how recently it was found, with `ASC` by how long ago. Undated rows are **not**
+#: pushed to one end, which is what "neither ancient nor brand new" means.
+_LISTED_KEY_SQL = "COALESCE(" + _LISTED_AT_SQL + ", julianday(first_seen_at))"
+
+#: The order of every branch for each key: the sort key, then `id DESC`.
+#:
+#: `id DESC` is not decoration. Paging is `OFFSET`-based, so the order has to be **total**
+#: (§T17): prices tie constantly (and 2,183 rows once shared one `first_seen_at`), and `OFFSET`
+#: over a partial order repeats or skips rows. Every sort therefore ends in `id DESC`, which is
+#: unique, and a row can never appear on two pages of the same walk.
+_SORT_ORDERS: Dict[str, str] = {
+    "date-desc": "first_seen_at DESC, id DESC",
+    "price-asc": "price ASC, id DESC",
+    "price-desc": "price DESC, id DESC",
+    "listed-desc": _LISTED_KEY_SQL + " DESC, id DESC",
+}
+
+#: Every key `?sort=` accepts. `brand-roundrobin` means "no reordering" (the default).
+FEED_SORT_KEYS = ("date-desc", "price-asc", "price-desc", "listed-desc", "brand-roundrobin")
+
+#: The one UI key the server cannot answer, and the sentence that says why (see above).
+FEED_SORT_CLIENT_ONLY = "unseen-first"
+
+#: Spellings of "the default composition", accepted so a client can always say what it means.
+_DEFAULT_SORT_SPELLINGS = ("", "brand-roundrobin", "brandroundrobin", "brand-mix", "default", "date")
+
+
+def normalise_feed_sort(value: Optional[str]) -> Optional[str]:
+    """`?sort=` as an accepted key, `None` for the default, or `ValueError` for a refusal.
+
+    - absent / blank / `brand-roundrobin` / `date` / `brand-mix` -> `None` (the §T23 default).
+      `brand-roundrobin` is *recognised* and answers the default: it is a page composition, and
+      a client that asks for it must get exactly the feed it always got.
+    - `price-asc` / `price-desc` / `listed-desc` / `date-desc` -> themselves.
+    - `unseen-first` -> `ValueError` (the seen state is browser-local; see the note above).
+    - anything else -> `None`. An unknown key is the default order, never a 500 — the value is
+      only ever compared against this map, so it cannot reach the SQL.
+    """
+    key = (value or "").strip().lower()
+    if key in _DEFAULT_SORT_SPELLINGS:
+        return None
+    if key == FEED_SORT_CLIENT_ONLY:
+        raise ValueError(
+            "sort=unseen-first is applied by the browser: the seen state lives in this "
+            "browser's localStorage, not in the server's viewed_items, so the server has no "
+            "seen set to order by. Every other sort is server-side."
+        )
+    return key if key in FEED_SORT_KEYS else None
+
+
+def _sort_clause(sort: Optional[str], prefix: str = "") -> str:
+    """The `ORDER BY` tail for one key, or `""` for the default composition.
+
+    `prefix` names the columns through the alias the branch reads them by (`l.` inside the
+    ranking subquery), the same convention `_watchlist_clause()` uses. `None` /
+    `brand-roundrobin` adds nothing, so the branch's own §T17/§T23 composition is the whole
+    order — the default stays byte-identical.
+    """
+    try:
+        key = normalise_feed_sort(sort)
+    except ValueError:
+        key = None  # a caller that bypassed the route gets the default, never an error here
+    if not key:
+        return ""
+    order = _SORT_ORDERS[key]
+    if prefix:
+        order = (
+            order.replace("first_seen_at", f"{prefix}first_seen_at")
+            .replace("posted_at", f"{prefix}posted_at")
+            .replace("price ", f"{prefix}price ")
+            .replace("id DESC", f"{prefix}id DESC")
+        )
+    return ", " + order
+
+
+def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform: Optional[str] = None, days: Optional[int] = None, per_platform_limit: Optional[int] = None, exclude_platforms: Optional[Iterable[str]] = None, offset: int = 0, q: Optional[str] = None, watchlist_only: bool = False, sort: Optional[str] = None) -> List[Dict[str, Any]]:
     """The feed window: `limit` rows starting at `offset` (TASKS.md §T17).
 
     `days=None` means "all time" (the retained window, `LISTING_RETENTION_DAYS`),
@@ -401,6 +1347,19 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
     2026-09-30) and `OFFSET` over a partial order repeats or skips rows. Every
     branch therefore breaks ties by `id DESC`, and a row can never appear on two
     pages of the same walk.
+
+    `q` is the free-text search (§T83). It joins the **same** WHERE as `brand` and
+    `platform`, so a search inside a platform view searches that platform's rows, and
+    `count_feed_window()` (which shares `_search_clause()`) counts exactly the rows served
+    here. Both branches below share `filters`, so neither can forget it.
+
+    `sort` (§T93) is the row order, applied by the server over the **whole** filtered window
+    before `LIMIT`/`OFFSET` — not a re-order of the page the caller already holds, which is
+    the defect the card reports. `None` / `brand-roundrobin` is the default composition below
+    (unchanged, byte for byte); the other keys replace the branch's tail order (see
+    `_SORT_ORDERS`). The row *set* is decided by `filters` alone: a sort never changes which
+    rows qualify, only their order — `count_feed_window()` needs no `sort`, because the count
+    does not depend on it.
     """
     filters = " WHERE 1=1"
     filter_params: List[Any] = []
@@ -412,6 +1371,9 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
     if platform:
         filters += " AND platform = ?"
         filter_params.append(platform)
+    search = _search_clause(q, filter_params)
+    if search:
+        filters += " AND " + search
 
     # Parked platforms (config.DISABLED_PLATFORMS) are hidden from every feed view, so a
     # row left behind by an old sweep can never resurface in the UI. The clause is part of
@@ -422,23 +1384,67 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
         filters += f" AND platform NOT IN ({','.join('?' * len(excluded))})"
         filter_params.extend(excluded)
 
+    # §T82: the watchlist is a clause of the SAME WHERE, so it composes with brand,
+    # platform, days and search instead of filtering the loaded page. Both branches
+    # below splat it inside `FROM listings l{...}`, so it names the column as `l.item_key`.
+    watch_clause = _watchlist_clause(watchlist_only, "l")
+    if watch_clause:
+        filters += " AND " + watch_clause
+
+    # §T93: the order of the window. `None` / `brand-roundrobin` keeps §T17/§T23 exactly as
+    # they were (rank first, then recency, then id) — byte for byte, because a sort parameter
+    # must not change the feed it was not asked about. Any other key **is** the order:
+    #
+    #   ORDER BY <sort columns>, id DESC
+    #
+    # over the whole filtered window, before `LIMIT`/`OFFSET`. That is what the report asked
+    # for — *"it seems to sort within in shown listings page and not overall"* — and it is the
+    # only way the globally cheapest row can lead from page 1.
+    #
+    # **What §T17/§T23 still do under a sort: page *composition*.** The rank columns stay in
+    # the subquery and the per-platform cap stays a `WHERE` on them, so a loud platform still
+    # cannot fill a page (the platform view ranks per *brand* the same way). The rank is simply
+    # no longer an `ORDER BY` key, because a rank-first order would put an expensive rank-1 row
+    # above the cheapest row of the window — the defect, one level down. Stated as the
+    # trade-off it is: with a sort key, a page holds each platform's/brand's best rows *under
+    # that key* rather than its newest, which is exactly what sorting means.
+    try:
+        active_sort = normalise_feed_sort(sort)
+    except ValueError:
+        active_sort = None  # a caller that bypassed the route gets the default, never an error
+    # The sort's own columns (`id DESC` included), or `None` for the default composition.
+    sort_tail = _sort_clause(active_sort) or None
+    sort_columns = sort_tail[len(", "):] if sort_tail else None
+
+    # Default: the composition, unchanged (§T17/§T23). A sort key: the key IS the order over
+    # the whole filtered window; the rank column and the cap keep deciding *which* rows are in
+    # the window, never where they come in it.
+    brand_order = (
+        "ORDER BY " + sort_columns if sort_columns
+        else "ORDER BY _brand_rank ASC, first_seen_at DESC, id DESC"
+    )
+    platform_order = (
+        "ORDER BY " + sort_columns if sort_columns
+        else "ORDER BY _platform_rank ASC, first_seen_at DESC, id DESC"
+    )
+
     with get_connection() as conn:
         if platform:
             # A single-platform view shows one platform, so the *brands* take the place
             # the platforms hold in the fairness argument below (§T23).
             #
-            # `first_seen_at` is scan-batch time and one target is one burst (one brand's
-            # target wrote 100 rows in 35 s on 2026-10-20). A plain
-            # `ORDER BY first_seen_at DESC` page is therefore 2 brands out of many: that is
-            # the "only one brand shows" report. Rank each brand the same way the
+            # `first_seen_at` is scan-batch time and one target is one burst (Mercari's
+            # Yohji target wrote 100 rows in 35 s on 2026-10-20). A plain
+            # `ORDER BY first_seen_at DESC` page is therefore 2 brands out of 51: that is
+            # the "mercari only shows yohji" report. Rank each brand the same way the
             # mixed feed ranks each platform -- rank 1 of every brand, then rank 2, ... --
-            # so page 1 holds every brand and the loudest holds 12 of 600
+            # so page 1 holds all 51 mercari brands and the loudest holds 12 of 600
             # (measured on the live DB 2026-10-29), instead of 100 of 120.
             #
             # `_brand_rank` plus recency plus id is a total order, so `OFFSET` still walks
             # every row exactly once and no row can appear on two pages. The tail pages
             # necessarily hold the deepest ranks of the biggest brands (mercari's last
-            # page is 230/571 of one brand); that leftover split is unavoidable while every row
+            # page is 230/571 Yohji); that leftover split is unavoidable while every row
             # is served exactly once, and it is why page 1 is the page that matters.
             rows = conn.execute(
                 f"""SELECT * FROM (
@@ -448,7 +1454,7 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
                         ) AS _brand_rank
                         FROM listings l{filters}
                     )
-                    ORDER BY _brand_rank ASC, first_seen_at DESC, id DESC
+                    {brand_order}
                     LIMIT ? OFFSET ?""",
                 filter_params + [limit, max(0, offset)],
             ).fetchall()
@@ -472,9 +1478,20 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
         # A's 100th row can be newer than platform B's 2nd). The client sorts each
         # page by date, and a global date order is what starved the quiet platforms
         # in the first place.
+        #
+        # §T93: the cap is a **selection** rule ("which rows exist in this window"), so with a
+        # sort key it is lifted entirely (`sort_columns` truthy). Leaving it on would delete
+        # every platform row past the cap *before* the sort ran — the globally cheapest row of
+        # a loud platform could be rank 900 and simply not in the window, which is the same
+        # class of bug the card removes. The quiet platform is not starved by that: the cap's
+        # job (a loud platform filling the page) is done by the sort itself, which interleaves
+        # platforms on every key it can order by. `per_platform_limit=0` means "uncapped" and
+        # still does; the default composition keeps its cap exactly as before.
         per_platform = per_platform_limit
         if per_platform is None:
             per_platform = max(10, limit // 4)
+        if sort_columns:
+            per_platform = 0
         cap_clause = "WHERE _platform_rank <= ?" if per_platform else ""
         params: List[Any] = list(filter_params)
         if per_platform:
@@ -488,7 +1505,7 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
                     ) AS _platform_rank
                     FROM listings l{filters}
                 ) {cap_clause}
-                ORDER BY _platform_rank ASC, first_seen_at DESC, id DESC
+                {platform_order}
                 LIMIT ? OFFSET ?""",
             params,
         ).fetchall()
@@ -500,11 +1517,11 @@ def get_recent_listings(limit: int = 100, brand: Optional[str] = None, platform:
 def _brand_clause(column: str, value: str, params: List[Any]) -> str:
     """The brand predicate for one filter value; appends its parameters (§T48).
 
-    A brand filter is a *contains* match (§T40: a short brand name finds every longer name that
-    contains it), and `UNRESOLVED_BRAND` is matched exactly as well as by
+    A brand filter is a *contains* match (§T40: "Yohji" finds "Yohji Yamamoto
+    POUR HOMME"), and `UNRESOLVED_BRAND` is matched exactly as well as by
     contains. The fold is half of why the 2026-11-11 report stops here: rows
-    written before §T48 are filed under a store's spelling (a lowercase slug,
-    a katakana form) that the catalogue lacks, so the feed entry that shows
+    written before §T48 are filed under a card spelling ("commedesgarcons",
+    "コムデギャルソン") that the catalogue lacks, so the feed entry that shows
     that brand has to find them -- and a row nothing can name gets a visible
     group ("Unresolved") instead of being unreachable. The other half is the
     write-time canonicalisation in `scrapers.base.brand_name_for_row()`.
@@ -520,9 +1537,67 @@ def _brand_clause(column: str, value: str, params: List[Any]) -> str:
     return f"{column} LIKE ?"
 
 
+def feed_window_age(exclude_platforms: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """How old the retained inventory actually is, so the UI can stop promising 30 days (§T59).
+
+    The `Last 30 days` / `All time` toggle is a real filter (measured: on a copy of the
+    live table with 5,867 rows backdated to 2026-09-01 the two modes answered 46,356
+    and 52,223), but while the whole table is younger than 30 days the two modes are
+    *necessarily* identical, and a user clicking between them sees nothing move and
+    concludes the button is broken. The honest answer is a number, not a code change:
+
+    - `total` — every retained row (the parked platforms excluded, like the feed);
+    - `within_30_days` — how many of those are inside the toggle's 30-day window;
+    - `oldest_first_seen_at` / `newest_first_seen_at` — the brackets of that data;
+    - `span_days` — how many days of data there are, i.e. the widest window that can
+      differ from a narrower one;
+    - `source` — `"listings"`, or `"unavailable"` with `total: 0` when the table cannot
+      be read. A caller then says *nothing* rather than inventing an age; an empty feed
+      and an unreadable one both count as 0 here, which is why `source` exists.
+
+    Read-only: two aggregate reads, no schema change, no write.
+    """
+    excluded = _normalise_platform_filter(exclude_platforms)
+    where = " WHERE 1=1"
+    params: List[Any] = []
+    if excluded:
+        where += f" AND platform NOT IN ({','.join('?' * len(excluded))})"
+        params.extend(excluded)
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n,"
+                " MIN(first_seen_at) AS oldest,"
+                " MAX(first_seen_at) AS newest,"
+                " SUM(CASE WHEN first_seen_at >= datetime('now', '-30 days')"
+                "     THEN 1 ELSE 0 END) AS recent"
+                f" FROM listings{where}",
+                params,
+            ).fetchone()
+            span = conn.execute(
+                "SELECT julianday(?) - julianday(?) AS days",
+                (row["newest"], row["oldest"]),
+            ).fetchone() if row["oldest"] and row["newest"] else None
+    except Exception as exc:  # a missing table must degrade, never break the count route
+        return {"total": 0, "within_30_days": 0, "oldest_first_seen_at": None,
+                "newest_first_seen_at": None, "span_days": None,
+                "source": "unavailable", "error": str(exc)}
+    span_days = span["days"] if span and span["days"] is not None else None
+    return {
+        "total": int(row["n"] or 0),
+        "within_30_days": int(row["recent"] or 0),
+        "oldest_first_seen_at": row["oldest"],
+        "newest_first_seen_at": row["newest"],
+        "span_days": None if span_days is None else round(float(span_days), 2),
+        "source": "listings",
+    }
+
+
 def count_feed_window(brand: Optional[str] = None, platform: Optional[str] = None,
                       days: Optional[int] = None,
-                      exclude_platforms: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+                      exclude_platforms: Optional[Iterable[str]] = None,
+                      q: Optional[str] = None,
+                      watchlist_only: bool = False) -> Dict[str, Any]:
     """How much the feed *could* show under the same filters (§T17).
 
     The UI needs `page X of N` and "loaded / available", and both have to count the
@@ -544,9 +1619,16 @@ def count_feed_window(brand: Optional[str] = None, platform: Optional[str] = Non
     from a second `COUNT(*)`: one statement, one snapshot. A parked platform is
     absent from the group, so asking for one still answers `total: 0` -- exactly what
     `get_recent_listings(platform=..., exclude_platforms=...)` serves.
+
+    `q` is §T83's search. It is a clause of the same WHERE, so **every** number here is
+    search-scoped: `total` becomes the number of matches, which is what makes a narrow
+    search read `Page 1 of 1` instead of `Page 1 of 12`. That is the whole point of the
+    card -- the pager's denominator is the matches, not the rows in the window. The
+    `data` block on the route (`feed_window_age`) stays deliberately *un*scoped: it
+    answers "how much history exists", which a search term does not change.
     """
-    # Same rows get_recent_listings() counts, minus the platform clause: brand, days
-    # and the parked-platform exclusion. The platform filter is applied to `total`
+    # Same rows get_recent_listings() counts, minus the platform clause: brand, days,
+    # search and the parked-platform exclusion. The platform filter is applied to `total`
     # alone, below -- never to the GROUP BY.
     filters = " WHERE 1=1"
     params: List[Any] = []
@@ -555,10 +1637,20 @@ def count_feed_window(brand: Optional[str] = None, platform: Optional[str] = Non
         params.append(days)
     if brand:
         filters += " AND " + _brand_clause("brand_name", brand, params)
+    search = _search_clause(q, params)
+    if search:
+        filters += " AND " + search
     excluded = _normalise_platform_filter(exclude_platforms)
     if excluded:
         filters += f" AND platform NOT IN ({','.join('?' * len(excluded))})"
         params.extend(excluded)
+    # §T82: the same clause `get_recent_listings()` appends, so the pager's denominator is
+    # the number of saved rows the feed would serve -- and with a platform selected,
+    # `by_platform` still answers per platform, only narrower. This query is
+    # `FROM listings{filters}` with no alias, so the predicate names the table itself.
+    watch_clause = _watchlist_clause(watchlist_only, "listings")
+    if watch_clause:
+        filters += " AND " + watch_clause
 
     with get_connection() as conn:
         by_platform = {
@@ -573,8 +1665,22 @@ def count_feed_window(brand: Optional[str] = None, platform: Optional[str] = Non
     return {"total": total, "by_platform": by_platform, "all_total": all_total}
 
 
+def delete_app_setting(key: str) -> bool:
+    """Remove one setting row; returns whether a row existed.
+
+    This is how "revert to the .env default" is expressed (§T66): with the row gone,
+    `settings.resolve()` falls through to the `config.py` value, the same way §T12's
+    notifier credentials hand a field back to the environment when cleared.
+    """
+    _ensure_app_settings_table()
+    with get_connection() as conn:
+        cursor = conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+    return cursor.rowcount > 0
+
+
 def apply_retention(listing_days: Optional[int] = None,
-                    scan_run_days: Optional[int] = None) -> Dict[str, int]:
+                    scan_run_days: Optional[int] = None,
+                    notifier_log_days: Optional[int] = None) -> Dict[str, int]:
     """
     Delete every row the retention windows have aged out, in one transaction.
 
@@ -594,6 +1700,12 @@ def apply_retention(listing_days: Optional[int] = None,
       "new" on the next scan -- changing that is a policy decision, not a cleanup one.
     - `scan_run_days` -> `config.SCAN_RUN_RETENTION_DAYS` (90 by default, §T15).
       `scan_runs` grows a few rows per sweep forever and only the newest run is shown.
+    - `notifier_log_days` -> `config.NOTIFIER_LOG_RETENTION_DAYS` (90 by default,
+      §T18). **`0` means keep every record forever** and is passed through as such,
+      never clamped to 1: for this one window 0 is a value (and the consequence —
+      the dedupe key never re-arms — is documented in `config.py`). The window is a
+      parameter since §T66 so a stored override resolved at call time reaches the
+      DELETE; `retention.run_retention_cleanup()` is the only caller that omits it.
 
     Order matters. `listings` goes first so its FK (`price_history.item_key ...
     ON DELETE CASCADE`) takes each pruned listing's price rows with it; the orphan
@@ -604,6 +1716,8 @@ def apply_retention(listing_days: Optional[int] = None,
     """
     listing_days = LISTING_RETENTION_DAYS if listing_days is None else listing_days
     scan_run_days = SCAN_RUN_RETENTION_DAYS if scan_run_days is None else scan_run_days
+    if notifier_log_days is None:
+        notifier_log_days = NOTIFIER_LOG_RETENTION_DAYS
 
     removed = {
         "listings": 0,
@@ -614,24 +1728,92 @@ def apply_retention(listing_days: Optional[int] = None,
     }
     with get_connection() as conn:
         removed["listings"] = conn.execute(
-            "DELETE FROM listings WHERE first_seen_at < datetime('now', '-' || ? || ' days')",
-            (listing_days,),
+            "DELETE " + _LISTINGS_AGED_SQL, (listing_days,)
         ).rowcount
         removed["price_history"] = conn.execute(
-            "DELETE FROM price_history WHERE item_key NOT IN (SELECT item_key FROM listings)"
+            "DELETE " + _PRICE_ORPHANS_SQL
         ).rowcount
         removed["viewed_items"] = conn.execute(
-            "DELETE FROM viewed_items WHERE item_key NOT IN (SELECT item_key FROM listings)"
+            "DELETE " + _VIEWED_ORPHANS_SQL
         ).rowcount
         removed["scan_runs"] = conn.execute(
-            "DELETE FROM scan_runs WHERE started_at < datetime('now', '-' || ? || ' days')",
-            (scan_run_days,),
+            "DELETE " + _SCAN_RUNS_AGED_SQL, (scan_run_days,)
         ).rowcount
     # §T18: the dispatch log grows one row per rule × channel per notified item, so it
     # needs the same ceiling as everything else. Pruning also re-arms dedupe for those
     # items, which is exactly what a dedupe window means.
-    removed["notifier_log"] = _purge_notifier_log(NOTIFIER_LOG_RETENTION_DAYS)
+    removed["notifier_log"] = _purge_notifier_log(notifier_log_days)
     return removed
+
+
+# The predicates `apply_retention()` deletes by, written once. The DELETE below and
+# `retention_counts()`'s COUNT read the same constants, so the Options page's impact
+# preview (§T66) cannot drift from what a prune actually removes — the preview is the
+# prune with the verb changed, not a second query that happens to agree today.
+_LISTINGS_AGED_SQL = "FROM listings WHERE first_seen_at < datetime('now', '-' || ? || ' days')"
+_SCAN_RUNS_AGED_SQL = "FROM scan_runs WHERE started_at < datetime('now', '-' || ? || ' days')"
+_NOTIFIER_LOG_AGED_SQL = "FROM notifier_log WHERE created_at < datetime('now', ?)"
+_PRICE_ORPHANS_SQL = "FROM price_history WHERE item_key NOT IN (SELECT item_key FROM listings)"
+_VIEWED_ORPHANS_SQL = "FROM viewed_items WHERE item_key NOT IN (SELECT item_key FROM listings)"
+# Listings whose `item_key` sits on more than one platform: `item_key` is UNIQUE today,
+# so this is 0, but a count of rows and a rowcount of deleted rows would disagree by
+# exactly this number if the constraint ever went away.
+_DUPLICATE_LISTINGS_SQL = (
+    "FROM listings WHERE item_key IN"
+    " (SELECT item_key FROM listings GROUP BY item_key HAVING COUNT(*) > 1)"
+)
+
+
+def retention_counts(
+    listing_days: Optional[int] = None,
+    scan_run_days: Optional[int] = None,
+    notifier_log_days: Optional[int] = None,
+) -> Dict[str, int]:
+    """How many rows a prune would delete for these windows. **Reads only.**
+
+    Same keys, order and predicates as `apply_retention()` (`compacted` is not a row
+    count and is not reported), so a caller can show a user the impact before they
+    commit to it. `notifier_log_days=0` means "keep forever" and counts 0, matching
+    the prune. `duplicates` is the one key `apply_retention()` does not have: see
+    `_DUPLICATE_LISTINGS_SQL`.
+    """
+    listing_days = LISTING_RETENTION_DAYS if listing_days is None else listing_days
+    scan_run_days = SCAN_RUN_RETENTION_DAYS if scan_run_days is None else scan_run_days
+    if notifier_log_days is None:
+        notifier_log_days = NOTIFIER_LOG_RETENTION_DAYS
+    days = int(notifier_log_days or 0)
+
+    counts = {
+        "listings": 0,
+        "price_history": 0,
+        "viewed_items": 0,
+        "scan_runs": 0,
+        "notifier_log": 0,
+        "duplicates": 0,
+    }
+    with get_connection() as conn:
+        counts["listings"] = conn.execute(
+            f"SELECT COUNT(*) {_LISTINGS_AGED_SQL}", (listing_days,)
+        ).fetchone()[0]
+        counts["price_history"] = conn.execute(
+            f"SELECT COUNT(*) {_PRICE_ORPHANS_SQL}"
+        ).fetchone()[0]
+        counts["viewed_items"] = conn.execute(
+            f"SELECT COUNT(*) {_VIEWED_ORPHANS_SQL}"
+        ).fetchone()[0]
+        counts["scan_runs"] = conn.execute(
+            f"SELECT COUNT(*) {_SCAN_RUNS_AGED_SQL}", (scan_run_days,)
+        ).fetchone()[0]
+        counts["duplicates"] = conn.execute(
+            f"SELECT COUNT(*) {_DUPLICATE_LISTINGS_SQL}"
+        ).fetchone()[0]
+    if days > 0:
+        _ensure_notifier_tables()
+        with get_connection() as conn:
+            counts["notifier_log"] = conn.execute(
+                f"SELECT COUNT(*) {_NOTIFIER_LOG_AGED_SQL}", (f"-{days} days",)
+            ).fetchone()[0]
+    return {key: int(value) for key, value in counts.items()}
 
 
 def _purge_notifier_log(older_than_days: int) -> int:
@@ -738,19 +1920,70 @@ def get_price_drops(limit: int = 50, exclude_platforms: Optional[Iterable[str]] 
         """
         return [dict(r) for r in conn.execute(query, clause_params + [limit]).fetchall()]
 
-def record_scan_start(platform: str = "all", sweep_id: Optional[int] = None) -> int:
+def record_scan_start(platform: str = "all", sweep_id: Optional[int] = None,
+                      kind: Optional[str] = None) -> int:
     """Open a `scan_runs` row; `sweep_id` links a per-platform row to its sweep (§T30).
 
     A sweep row has `sweep_id IS NULL`; every platform row of that sweep points at it,
     so "what did this sweep actually do, per store" is `WHERE sweep_id = ?` instead of
     a guess from timestamps. The default keeps every pre-§T30 call site unchanged.
+
+    `kind` is `incremental` or `full` (§T78). It is written on the top-level sweep row
+    only -- the daemon passes it, `run_scan()`'s call sites keep their default -- and
+    is what lets the card *prove* which cadence ran (`SELECT kind FROM scan_runs`).
     """
     with get_connection() as conn:
         cur = conn.execute(
-            "INSERT INTO scan_runs (platform, status, sweep_id) VALUES (?, 'running', ?) RETURNING id",
-            (platform, sweep_id),
+            "INSERT INTO scan_runs (platform, status, sweep_id, kind) "
+            "VALUES (?, 'running', ?, ?) RETURNING id",
+            (platform, sweep_id, kind),
         )
         return cur.fetchone()[0]
+
+
+def last_finished_sweep() -> Optional[Dict[str, Any]]:
+    """The last top-level sweep that finished, or `None` when none ever has (§T78).
+
+    "Finished" is a non-'running' top-level row (`sweep_id IS NULL`), and the moment is
+    `completed_at`, falling back to `started_at` for a row a reaper closed without one.
+    This is the anchor the daemon's interval is measured from -- not the boot clock --
+    so a container that restarts more often than the interval still scans
+    (`scan_schedule.next_due_at`).
+
+    Only rows from *this* cadence count: a sweep with no recorded `kind` predates
+    §T78, and the old wall-clock daemon's rows must not make the new interval look
+    already satisfied by a 09:00 sweep from days ago... they still anchor the first
+    wait, which is the honest behaviour -- the last real sweep really was that long
+    ago. The return is the row as a dict so a caller can log it.
+    """
+    with get_connection() as conn:
+        row = conn.execute(
+            """SELECT id, started_at, completed_at, kind, status
+               FROM scan_runs
+               WHERE sweep_id IS NULL AND status != 'running'
+               ORDER BY COALESCE(completed_at, started_at) DESC, id DESC
+               LIMIT 1"""
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def recent_sweep_kinds(limit: int = 200) -> List[Optional[str]]:
+    """The last `limit` finished top-level sweeps' `kind`s, **oldest first** (§T78).
+
+    The daemon's full-resweep cadence is a count of sweeps since the last full one
+    (`scan_schedule.sweeps_since_full_resweep`), so it is read back from here instead
+    of held in the process: a restart must not reset the count. `None` (a row from
+    before the column existed) is reported as-is and counts as "not full".
+    """
+    with get_connection() as conn:
+        rows = conn.execute(
+            """SELECT kind FROM scan_runs
+               WHERE sweep_id IS NULL AND status != 'running'
+               ORDER BY COALESCE(completed_at, started_at) DESC, id DESC
+               LIMIT ?""",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [row["kind"] for row in reversed(rows)]
 
 # `scan_runs.error_log` was written exactly once, by `record_scan_end()`, so a sweep
 # that was killed kept nothing but the reaper's "process restarted" note. That is how
@@ -894,6 +2127,127 @@ def get_platform_scan_states(blocked: Optional[Dict[str, int]] = None) -> List[D
     return [states[platform] for platform in sorted(states)]
 
 
+# §T68 -- "when did the last pull finish?" is a question the table has always been able
+# to answer (`scan_runs.completed_at`) and that nothing ever asked. The header showed a
+# time derived from a *browser* clock and, worse, parsed the stored naive-UTC text as
+# local time, so it was plausibly wrong by the UTC offset.
+#
+# The threshold was chosen when the daemon was a once-a-day 09:00 sweep: a full sweep has
+# been measured at up to ~2 h (`[budget]` lines, §T30), so 26 h = the daily cadence plus
+# the sweep ceiling, and a 24 h threshold would have flagged a healthy daemon every day
+# (the same "always red, so never read" failure the coverage strip avoids). §T78 replaced
+# the daily cadence with an interval (default 6 h), so 26 h is now a *deliberately
+# conservative* ceiling: a healthy daemon never reaches it, and a stopped one is still
+# flagged rather than hidden. It is not tightened to the interval on purpose -- a slow
+# full resweep (§T78 runs one every 7 days) must not look like a dead daemon.
+LAST_PULL_STALE_AFTER_SECONDS = 26 * 3600
+
+
+def _seconds_since(stamp: Optional[str], now: Optional[datetime] = None) -> Optional[int]:
+    """Seconds between a stored naive-UTC stamp and `now` (UTC), or `None`.
+
+    The stored format is `'YYYY-MM-DD HH:MM:SS'` with **no** offset (§T26), so a bare
+    `datetime.fromisoformat()` yields a *naive* value that must be tagged UTC before it is
+    subtracted from an aware clock. Skipping that tag is exactly how "2 hours ago" becomes
+    "10 hours ago" on this box (UTC+08:00) — a plausible, wrong number.
+    """
+    text = (stamp or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    reference = now or datetime.now(UTC)
+    return max(0, int((reference - parsed).total_seconds()))
+
+
+def get_last_pull(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """When the most recent **finished** pull ended, globally and per platform (§T68).
+
+    `scan_runs` has recorded this since §T29; the feed never showed it, and the number it
+    did show came from the browser. This is the server's own answer, so the UI cannot
+    invent one:
+
+    - `global` is the newest run with `completed_at` set and `sweep_id IS NULL` — a
+      top-level pull (a full sweep, or a `--platform` run). A per-platform child row of a
+      sweep is a *slice* of a pull and finishes before the sweep does, so it must not be
+      reported as "the last pull"; it is what `by_platform` is for.
+    - `by_platform` is the newest finished row per platform, child row included, because
+      "when did Mercari last finish" is exactly its own row's `completed_at`.
+    - `server_now` travels with the age so the client can advance the clock from the
+      **server's** reading instead of trusting a browser whose clock may be days off.
+    - `stale` is decided here (`LAST_PULL_STALE_AFTER_SECONDS`) rather than in the UI, so
+      a second client cannot pick a different threshold and disagree about the same row.
+
+    A `running` row is not a finished pull and is skipped by construction (`completed_at`
+    is NULL until `record_scan_end()` writes it), so a scan that is in flight today still
+    reports yesterday's completion — which is what "when did the last pull finish" means.
+    """
+    reference = now or datetime.now(UTC)
+    server_now = reference.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+    def describe(row: Any) -> Dict[str, Any]:
+        completed = (row["completed_at"] or "").strip()
+        age = _seconds_since(completed, reference)
+        return {
+            "finished_at": completed,
+            "started_at": (row["started_at"] or "").strip() or None,
+            "platform": (row["platform"] or "").strip() or None,
+            "status": (row["status"] or "").strip() or None,
+            "total_found": row["total_found"] or 0,
+            "new_items": row["new_items"] or 0,
+            # `None` rather than 0 when the stamp could not be read: "we do not know how
+            # old this is" and "it finished just now" are different claims.
+            "age_seconds": age,
+            "stale": (age is not None and age > LAST_PULL_STALE_AFTER_SECONDS),
+        }
+
+    payload: Dict[str, Any] = {
+        "server_now": server_now,
+        "source": "scan_runs",
+        "stale_after_seconds": LAST_PULL_STALE_AFTER_SECONDS,
+        "global": None,
+        "by_platform": {},
+    }
+
+    try:
+        with get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT platform, started_at, completed_at, status,
+                       total_found, new_items, sweep_id
+                FROM scan_runs
+                WHERE completed_at IS NOT NULL AND TRIM(COALESCE(completed_at, '')) <> ''
+                ORDER BY completed_at DESC, id DESC
+                """
+            ).fetchall()
+    except Exception as exc:  # a missing table must not take /api/scan/status down
+        payload["source"] = "unavailable"
+        payload["error"] = str(exc)
+        return payload
+
+    by_platform: Dict[str, Dict[str, Any]] = {}
+    top_level: Optional[Dict[str, Any]] = None
+    for row in rows:
+        entry = describe(row)
+        platform = entry["platform"]
+        if platform and platform not in by_platform:
+            by_platform[platform] = entry
+        if top_level is None and row["sweep_id"] is None:
+            top_level = entry
+
+    # Fallback, stated rather than silent: if no top-level row ever finished (a DB whose
+    # only surviving rows are pre-§T30, or a sweep the reaper closed but whose own
+    # `record_scan_end` never ran), the newest finished row of any kind is still more
+    # honest than "no pull has ever happened".
+    payload["global"] = top_level or (rows and describe(rows[0])) or None
+    payload["by_platform"] = by_platform
+    return payload
+
+
 def get_system_stats(exclude_platforms: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     # `total_listings` stays the true inventory count -- the handoffs read it as
     # "did rows land?" -- only the per-platform counters honour the parked list.
@@ -922,6 +2276,11 @@ def get_system_stats(exclude_platforms: Optional[Iterable[str]] = None) -> Dict[
             "new_today": new_today,
             "total_price_drops": total_price_drops,
             "last_run": dict(last_run) if last_run else None,
+            # §T59: the value retention actually resolved, so the feed UI can say when the
+            # retained window is shorter than the `Last 30 days` button asks for
+            # (`LISTING_RETENTION_DAYS=10` must not be presented as 30 days of data).
+            # Reported, never enforced here: the window itself is `config`'s.
+            "retention_days": LISTING_RETENTION_DAYS,
             # T7: per-platform row counts so the UI can report loaded-vs-available
             # instead of letting a starved platform look broken. Parked platforms are
             # dropped so the UI never advertises rows it will not be sent.
@@ -952,6 +2311,191 @@ def get_viewed_item_keys() -> List[str]:
     with get_connection() as conn:
         rows = conn.execute("SELECT item_key FROM viewed_items").fetchall()
         return [r["item_key"] for r in rows]
+
+# ---------------------------------------------------------------------------
+# The watchlist (§T82) — the saved listings, server-side and keyed by `item_key`
+# ---------------------------------------------------------------------------
+# These are the storage half; `watchlist.py` owns the per-item pass (what to fetch, when
+# to notify, the removal rule) and `app.py` owns the routes. Everything here is total on a
+# database that has never been migrated: `_ensure_watchlist_table()` is the "no such table"
+# guard, the same pattern `_ensure_notifier_tables()` established, so a route or a daemon
+# started against an old volume answers an empty list rather than a 500.
+
+
+def _ensure_watchlist_table() -> None:
+    """Create `watchlist` if this database predates it. Idempotent, cheap, never raises."""
+    with get_connection() as conn:
+        conn.execute(WATCHLIST_DDL)
+
+
+def _watchlist_row(row: sqlite3.Row) -> Dict[str, Any]:
+    """One stored watch as the API and the pass both read it (booleans as real booleans)."""
+    data = dict(row)
+    data["is_active"] = bool(data.get("is_active"))
+    data["missed_checks"] = int(data.get("missed_checks") or 0)
+    return data
+
+
+def get_watchlist_rows(only_active: bool = True) -> List[Dict[str, Any]]:
+    """Every saved item, newest save first (the API's order).
+
+    `only_active=True` is what the rescan and the feed filter ask for; a removed watch is
+    kept (`is_active = 0`) so the API can show *what* was removed and *when* it was last
+    seen, instead of the item silently disappearing from the user's list.
+    """
+    _ensure_watchlist_table()
+    where = " WHERE is_active = 1" if only_active else ""
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM watchlist{where} ORDER BY added_at DESC, id DESC"
+        ).fetchall()
+    return [_watchlist_row(row) for row in rows]
+
+
+def get_watchlist_item_keys(only_active: bool = True) -> List[str]:
+    """Just the keys — what the worker's `watched=` and the feed filter need."""
+    return [row["item_key"] for row in get_watchlist_rows(only_active=only_active)]
+
+
+def get_watchlist_row(item_key: str) -> Optional[Dict[str, Any]]:
+    """One watch by `item_key`, or `None` when that item was never saved."""
+    _ensure_watchlist_table()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM watchlist WHERE item_key = ?", (item_key,)
+        ).fetchone()
+    return _watchlist_row(row) if row else None
+
+
+def get_listing(item_key: str) -> Optional[Dict[str, Any]]:
+    """One stored listing by `item_key` (the event the dispatcher needs)."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM listings WHERE item_key = ?", (item_key,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_listing_price(item_key: str) -> Optional[int]:
+    """The stored price, or `None` when the row is gone."""
+    row = get_listing(item_key)
+    if not row or row.get("price") is None:
+        return None
+    return int(row["price"])
+
+
+def add_to_watchlist(item_key: str, platform: Optional[str] = None) -> Dict[str, Any]:
+    """Save an item. Idempotent: saving twice does not duplicate or re-date the row.
+
+    `platform` falls back to the stored listing's own platform, so a caller that only has
+    an `item_key` (the API route) does not have to look one up twice. `last_price` is
+    seeded from the listing **at save time**, which is what the first rescan compares
+    against --- without it the first pass would have to guess whether a price "changed".
+    On conflict the row is re-activated and its miss run cleared, but `last_price` is kept:
+    a re-save is not a reason to forget what the item last cost.
+    """
+    _ensure_watchlist_table()
+    key = str(item_key or "").strip()
+    if not key:
+        raise ValueError("item_key is required")
+    now = _utc_stamp()
+    with get_connection() as conn:
+        listing = conn.execute(
+            "SELECT platform, price FROM listings WHERE item_key = ?", (key,)
+        ).fetchone()
+        resolved_platform = str(platform or (listing["platform"] if listing else "") or "").strip()
+        price = listing["price"] if listing else None
+        conn.execute(
+            """
+            INSERT INTO watchlist (item_key, platform, added_at, last_price, last_seen_at, is_active)
+            VALUES (?, ?, ?, ?, ?, 1)
+            ON CONFLICT(item_key) DO UPDATE SET
+                platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE platform END,
+                is_active = 1,
+                missed_checks = 0,
+                last_price = COALESCE(watchlist.last_price, excluded.last_price)
+            """,
+            (key, resolved_platform, now, price, now),
+        )
+    return get_watchlist_row(key) or {
+        "item_key": key, "platform": resolved_platform, "is_active": True
+    }
+
+
+def remove_from_watchlist(item_key: str) -> bool:
+    """Forget an item. A hard delete: "unsave" means the row is not the user's any more.
+
+    Deliberately **not** `is_active = 0` (that is what a *detected removal* sets): the two
+    are different facts, and a re-save after an unsave must not resurrect a removal's
+    evidence. Returns whether a row existed, so a double-unsave can 404 honestly.
+    """
+    _ensure_watchlist_table()
+    with get_connection() as conn:
+        cursor = conn.execute("DELETE FROM watchlist WHERE item_key = ?", (str(item_key or ""),))
+    return cursor.rowcount > 0
+
+
+def toggle_watchlist(item_key: str, platform: Optional[str] = None) -> bool:
+    """Save it if it is not saved, unsave it if it is. Returns the resulting state."""
+    if get_watchlist_row(item_key):
+        remove_from_watchlist(item_key)
+        return False
+    add_to_watchlist(item_key, platform=platform)
+    return True
+
+
+def due_watchlist_rows(limit: int) -> List[Dict[str, Any]]:
+    """The watches one pass should check: active, oldest `last_checked_at` first.
+
+    Never-checked rows sort first (`last_checked_at IS NULL`), which is what makes a newly
+    saved item picked up on the **first** pass rather than after one interval. `limit` is
+    the pass's rate limit (`watchlist.MAX_CHECKS_PER_PASS`) --- the watchlist can be large,
+    so a pass is bounded and the remainder is the head of the next pass's queue.
+    """
+    _ensure_watchlist_table()
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM watchlist WHERE is_active = 1 "
+            "ORDER BY (last_checked_at IS NOT NULL), last_checked_at ASC, id ASC LIMIT ?",
+            (max(0, int(limit)),),
+        ).fetchall()
+    return [_watchlist_row(row) for row in rows]
+
+
+def record_watchlist_check(item_key: str, *, price: Optional[int] = None,
+                           found: bool = True) -> Dict[str, Any]:
+    """Write one pass's verdict for one item and return the row afterwards.
+
+    - **found** (`price` given): the item is still listed at that price. The miss run goes
+      to 0, `last_seen_at` / `last_checked_at` are stamped, and `last_price` follows only
+      when the price is real --- a page that rendered without a price is not a free item.
+    - **missing** (`found=False`): `missed_checks` increments and `last_checked_at` moves.
+      **`last_seen_at` does not**, which is what keeps "last seen 3 days ago" true: the
+      pass *looked*, it did not see the item.
+    """
+    now = _utc_stamp()
+    with get_connection() as conn:
+        if found:
+            conn.execute(
+                "UPDATE watchlist SET last_checked_at = ?, last_seen_at = ?, "
+                "last_price = COALESCE(?, last_price), missed_checks = 0 WHERE item_key = ?",
+                (now, now, price, str(item_key)),
+            )
+        else:
+            conn.execute(
+                "UPDATE watchlist SET last_checked_at = ?, "
+                "missed_checks = missed_checks + 1 WHERE item_key = ?",
+                (now, str(item_key)),
+            )
+    return get_watchlist_row(item_key) or {}
+
+
+def deactivate_watchlist_item(item_key: str) -> bool:
+    """Mark a saved item as gone (`is_active = 0`) once the removal rule has fired."""
+    _ensure_watchlist_table()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE watchlist SET is_active = 0 WHERE item_key = ?", (str(item_key),)
+        )
+    return cursor.rowcount > 0
 
 # ---------------------------------------------------------------------------
 # The stored exchange rate (TASKS.md §T53 for the pair, §T57 for the refresh)

@@ -16,6 +16,7 @@
  */
 import { apiUrl } from './apiBase';
 import type { RetentionPreview, SettingsPayload } from './retentionSettings';
+import type { ScanSettings } from './scanSettings';
 
 export interface SettingsAnswer<T> {
   /** Parsed body, or `null` when the response had none / was not JSON. */
@@ -81,3 +82,18 @@ export const pruneRetention = (values: Record<string, number | boolean | null> =
     '/api/settings/retention/prune',
     { method: 'POST', body: values }
   );
+
+/**
+ * The daemon's cadence (TASKS.md §T78) rides on the same two routes.
+ *
+ * There is no `/api/settings/scan` on purpose: one `GET /api/settings` answers both
+ * namespaces (`fields` for retention, `scan` for the schedule), so the two cards cannot
+ * read different answers, and one `POST` writes either because the backend validates the
+ * whole body before writing any of it. These two helpers exist only so the Scan card
+ * does not have to know that — and so its typing names its own namespace.
+ */
+export const getScanSettings = () => call<{ scan: ScanSettings }>('/api/settings');
+
+/** Save `{scan_field: value}`; `null` hands the field back to `.env`. */
+export const saveScanSettings = (values: Record<string, number | null>) =>
+  call<{ scan: ScanSettings }>('/api/settings', { method: 'POST', body: values });

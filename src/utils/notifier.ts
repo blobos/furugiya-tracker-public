@@ -736,7 +736,7 @@ const knobText = (raw: unknown, unit?: string): string => {
 };
 
 /**
- * One line of knobs for a matrix row, e.g. `¥3,000 or 10%`, `Label One, label two`.
+ * One line of knobs for a matrix row, e.g. `¥3,000 or 10%`, `a brand, anchorline`.
  *
  * It reads §T18's knob names first, then falls back to a generic rendering of whatever
  * the object holds. That fallback is the point: an unknown or renamed trigger still shows
@@ -796,9 +796,9 @@ export const rulesPayloadFromRules = (
  *
  * A list knob is stored as an **array** (§T18 keeps brand / keyword lists as JSON) and
  * edited as one comma-separated line. Splitting that line into the array on every
- * keystroke is what made a comma impossible to type: `"one,two"` splits to
- * `["one", ""]`, the empty tail is dropped, and a controlled input rebuilt from the
- * array re-renders as `"one"` — the comma is destroyed by the keystroke that typed it,
+ * keystroke is what made a comma impossible to type: `"anchorline,"` splits to
+ * `["anchorline", ""]`, the empty tail is dropped, and a controlled input rebuilt from the
+ * array re-renders as `"anchorline"` — the comma is destroyed by the keystroke that typed it,
  * so the second brand can never be entered.
  *
  * So the component keeps a local **draft string** and commits it on blur / Enter (§T21's
@@ -824,8 +824,8 @@ export const draftFromListItems = (value: unknown): string => {
 
 /**
  * The draft a user typed → the array to store. This is the **commit**, not the keystroke:
- * only here does an empty entry disappear, so `"one,"` can sit in the field while it is
- * being typed and still commit as `["one"]`.
+ * only here does an empty entry disappear, so `"anchorline,"` can sit in the field while it is
+ * being typed and still commit as `["anchorline"]`.
  *
  * A comma **or a newline** separates entries — the knob's help text promises both. Entries
  * are de-duped case-insensitively (two spellings of one brand are one brand, the §T47

@@ -4,9 +4,9 @@ import { ListingItem } from "../types";
  * Brand round-robin ordering for a single-platform feed view (TASKS.md §T23).
  *
  * Why this exists: `first_seen_at` is *scan-batch* time, and one scan target is one
- * burst (one brand's target wrote 100 rows in 35 s on 2026-10-20). Recency order
+ * burst (Mercari's Yohji target wrote 100 rows in 35 s on 2026-10-20). Recency order
  * therefore puts an entire brand first, so a platform view looked like "mercari only
- * shows one brand" even once the view really queried the platform. No recency signal can
+ * shows yohji" even once the view really queried the platform. No recency signal can
  * fix that until §T20's `posted_at` sweep lands, so the *order* has to share the page.
  *
  * The rule: the newest row of every brand, then the second newest of every brand, and
@@ -40,13 +40,24 @@ const newestFirst = (a: BrandInterleavable, b: BrandInterleavable): number => se
  * Rows inside a brand keep `firstSeenAt` desc order (ties keep their input order, so
  * the function is stable). Returns a new array; the input is never mutated.
  */
-export const interleaveByBrand = <T extends BrandInterleavable>(items: T[]): T[] => {
+export const interleaveByBrand = <T extends BrandInterleavable>(
+  items: T[],
+  /**
+   * §T70: how a row's brand is *keyed* for bucketing. Defaults to the raw spelling, which is
+   * the pre-§T70 behaviour and wrong for the same reason the brand filter was: `commedesgarcons`,
+   * `コムデギャルソン` and `Comme des Garçons (Multi)` are one brand to a user, so three buckets
+   * meant the round-robin shared the page with ghosts of brands that are already on it. A caller
+   * that knows the catalogue passes `(item) => umbrellaLabel(item.brandName, …)` and one house
+   * becomes one queue.
+   */
+  keyOf?: (item: T) => string
+): T[] => {
   if (items.length < 2) return items.slice();
 
   // 1. Bucket by brand, remembering each brand's first appearance for tie-breaking.
   const buckets = new Map<string, { item: T; index: number }[]>();
   items.forEach((item, index) => {
-    const key = brandKey(item);
+    const key = keyOf ? keyOf(item).trim().toLowerCase() || '\u0000unbranded' : brandKey(item);
     const bucket = buckets.get(key);
     if (bucket) bucket.push({ item, index });
     else buckets.set(key, [{ item, index }]);

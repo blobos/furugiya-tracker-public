@@ -13,8 +13,9 @@ accumulates but nobody reads any more:
   freelist.
 
 It is called on API boot (`app.on_startup`), at daemon start and after every daemon
-scan (`worker.daemon_loop`), so a long-running `worker.py --daemon` prunes daily
-instead of never touching the DB between restarts. Manual trigger:
+scan (`worker.daemon_loop`), so a long-running `worker.py --daemon` prunes on every
+sweep -- every `SCAN_INTERVAL_HOURS` (6 by default, §T78) -- instead of never touching
+the DB between restarts. Manual trigger:
 `uv run python worker.py --prune` from `python_app/`.
 
 Deliberately out of scope: `data/browser_profile/` (Playwright's cookie/cache store,

@@ -1,4 +1,8 @@
 import type { FeedWindowAge } from "./utils/feedWindowAge";
+import type { LastPullPayload } from "./utils/lastPull";
+// Re-exported so a component can take the contract from `types.ts` like every other field
+// of `ScanStatusPayload` (`ScanBanner.tsx` imports it from here).
+export type { LastPullPayload };
 
 export type PlatformType = 'mercari' | 'rakuten' | '2ndstreet' | 'ragtag' | 'kindal' | 'trefac' | 'vector_park' | 'bazzstore';
 
@@ -81,12 +85,19 @@ export type CurrencyPair = { base: 'JPY'; target: Currency };
  * control, so the UI never claims a recency it does not have. Revisit this if a card ever
  * exposes a date, or if the consignment stores add one to their list payload.
  */
+/*
+ * §T93 removed `discount-desc` ("Biggest Price Drops") from this union together with its menu
+ * entry. It ranked by a *percentage* of two columns (`original_price` / `price`), which is not
+ * an order the server can put in an `ORDER BY` — and every order is the server's now. A value
+ * persisted by an older build is dropped by `toFeedSortKey()`, whose allow-list is
+ * `SORT_KEYS` (`src/utils/sortOptions.ts`), so no stale choice can reach the feed and render
+ * an unselected `<select>`.
+ */
 export type FeedSortKey =
   | 'listed-desc'
   | 'date-desc'
   | 'price-asc'
   | 'price-desc'
-  | 'discount-desc'
   | 'unseen-first'
   | 'brand-roundrobin';
 
@@ -270,6 +281,15 @@ export interface ScanStatusPayload {
    * where a fallback source may fill it in.
    */
   platforms?: PlatformScanStatus[];
+  /**
+   * When the newest pull **finished**, globally and per platform (§T68).
+   *
+   * The field is optional for the same reason `platforms` is: an older backend does not
+   * send it. `undefined` therefore means "this backend does not report it" and the banner
+   * says `unknown` — it must never fall back to a browser clock, because that is exactly
+   * the plausible-but-wrong number this card removed.
+   */
+  last_pull?: LastPullPayload;
 }
 
 export interface ExchangeRateInfo {
@@ -308,13 +328,58 @@ export interface NotifierSettingsField {
   source?: 'settings' | 'env' | string | null;
 }
 
+/**
+ * One required field that has no value, as §T95's health signal names it.
+ *
+ * `field` is the API's own name (`webhook_url`, `topic`, `bot_token`, `chat_id`) and
+ * `label` is the same words the channel form prints, so a banner can say
+ * *"no Webhook URL is set"* without inventing a vocabulary of its own.
+ */
+export interface NotifierHealthMissingField {
+  field?: string;
+  label?: string;
+}
+
+/**
+ * §T95: whether an enabled channel can actually send.
+ *
+ * `state` is derived by the **server** from the same `resolve()` the transports use, so
+ * a client never infers it (and can never disagree with what the notifier would do):
+ *
+ * - `live` — enabled and every required field has a value;
+ * - `off` — disabled on purpose; **not a fault**, no banner and no badge (§T95 (e));
+ * - `unconfigured` — **enabled with a required field missing**; this is the only state
+ *   that raises a banner or counts in the burger badge.
+ *
+ * Absent when the backend predates §T95 — see `readNotifierHealth()` in
+ * `utils/notifierHealth.ts`, which says "not reported" rather than "fine".
+ */
+export interface NotifierChannelHealth {
+  state?: 'live' | 'off' | 'unconfigured' | string;
+  problem?: string | null;
+  missing?: NotifierHealthMissingField[];
+}
+
 /** One channel card: its label, on/off flag, and per-field credentials. */
 export interface NotifierChannelSettings {
   label?: string;
   enabled?: boolean;
   /** Every field has a value, i.e. the transport would actually send something. */
   configured?: boolean;
+  /** §T95: `enabled` + `configured` stated once, derived, with the field named. */
+  health?: NotifierChannelHealth;
   fields?: Record<string, NotifierSettingsField>;
+}
+
+/**
+ * §T95's top-level roll-up — the number the burger menu's badge prints.
+ *
+ * It is the **server's** list, not a second count computed in the browser: both the banner
+ * and the badge read this, so one can never say "2" while the other says "1".
+ */
+export interface NotifierHealthSummary {
+  unconfigured?: string[];
+  unconfigured_count?: number;
 }
 
 /** `GET|POST /api/notifier/settings` — always masked on the way out. */
@@ -323,6 +388,8 @@ export interface NotifierSettingsPayload {
   supported?: string[];
   /** Channels touched by the last POST (absent on a GET). */
   saved?: string[];
+  /** §T95: enabled-but-unconfigured channels + their count (absent pre-§T95). */
+  health?: NotifierHealthSummary;
 }
 
 /**

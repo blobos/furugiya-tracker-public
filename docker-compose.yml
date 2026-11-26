@@ -33,6 +33,13 @@ x-app-env: &app-env
   # Per-platform time slice per sweep (TASKS.md §T30), 0 = unlimited.
   MAX_SECONDS_PER_PLATFORM: "${MAX_SECONDS_PER_PLATFORM:-1800}"
   FULL_RESWEEP: "${FULL_RESWEEP:-0}"
+  # Daemon cadence (TASKS.md §T78): the cheap sweep every N hours, a full resweep every M
+  # days, and an optional preferred local hour for each (empty = run as due). All four are
+  # overridable live from Options → Scan schedule, which stores them in `app_settings`.
+  SCAN_INTERVAL_HOURS: "${SCAN_INTERVAL_HOURS:-6}"
+  FULL_RESWEEP_EVERY_DAYS: "${FULL_RESWEEP_EVERY_DAYS:-7}"
+  INCREMENTAL_PREFERRED_HOUR: "${INCREMENTAL_PREFERRED_HOUR:-}"
+  FULL_PREFERRED_HOUR: "${FULL_PREFERRED_HOUR:-}"
   LISTING_RETENTION_DAYS: "${LISTING_RETENTION_DAYS:-180}"
   SCAN_RUN_RETENTION_DAYS: "${SCAN_RUN_RETENTION_DAYS:-90}"
   TRIAGE_RETENTION_DAYS: "${TRIAGE_RETENTION_DAYS:-14}"

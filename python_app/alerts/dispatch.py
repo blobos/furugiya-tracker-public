@@ -360,8 +360,15 @@ def dispatch_listing_event(
     send: bool = True,
     rule_list: Optional[Sequence[Mapping[str, Any]]] = None,
     batcher: Optional[DiscordBatcher] = None,
+    is_removed: bool = False,
+    removed_misses: int = 0,
 ) -> List[Dict[str, Any]]:
     """The worker's entry point: one listing, every enabled rule (§T18).
+
+    `is_removed` / `removed_misses` are §T82's `watchlist_removed` event: the saved item's
+    own page could not see it for `removed_misses` consecutive passes. The pass decides
+    that (`watchlist.py`); this function only carries the fact to the matcher, which is
+    what keeps the removal rule in one place.
 
     `rule_list` is the rules the sweep already loaded: the worker reads them **once per
     scan** and passes them here, because a query per listing would cost more than the
@@ -379,6 +386,8 @@ def dispatch_listing_event(
             is_price_drop=is_price_drop,
             old_price=old_price,
             watched=watched,
+            is_removed=is_removed,
+            removed_misses=int(removed_misses or 0),
         )
         return dispatch_event(
             event, rule_list=rule_list, send=send, batcher=batcher

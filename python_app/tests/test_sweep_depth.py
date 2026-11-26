@@ -207,16 +207,39 @@ def test_run_scan_hands_each_paginating_scraper_its_own_key_set(temp_db, monkeyp
 # worker: the daemon's once-a-day full resweep
 # ---------------------------------------------------------------------------
 
-def test_should_full_resweep_once_a_day():
-    from datetime import date, timedelta
+def test_should_full_resweep_is_a_counted_cadence_not_a_calendar_day():
+    """§T78 rewrote this rule: the cadence is a COUNT of sweeps, read from `scan_runs`.
 
-    today = date(2026, 11, 4)
-    # No sweep since the process started (including a fresh daemon) is a full one.
-    assert worker.should_full_resweep(None, today) is True
-    # The same day twice is not: that is what makes the second sweep cheap.
-    assert worker.should_full_resweep(today, today) is False
-    # A new day is full again, so price drops and sold flags cannot freeze.
-    assert worker.should_full_resweep(today - timedelta(days=1), today) is True
+    Pre-§T78 it was `last_full_sweep != today` (one full sweep per calendar day, held in
+    the process). At a 6-hour interval that made every sweep of a day after the first
+    incremental for no reason, and a restart reset it -- so a container restarted often
+    made *every* sweep full. The defaults (7 days at 6 h) mean every 28th sweep is full;
+    `test_scan_schedule.py::test_every_nth_sweep_is_a_full_resweep` walks the sequence.
+    """
+    import scan_schedule as schedule
+
+    cadence = schedule.Cadence(interval_hours=6, full_resweep_every_days=7)
+    # 27 cheap sweeps since the last full one -> this one is the 28th, so it is full.
+    # That is what stops a price drop or a sold flag from freezing.
+    assert worker.should_full_resweep(27, cadence) is True
+    # The sweeps between are cheap...
+    assert worker.should_full_resweep(1, cadence) is False
+    assert worker.should_full_resweep(26, cadence) is False
+    # A different cadence moves the count with it (2 days at 6 h = every 8th sweep).
+    fast = schedule.Cadence(interval_hours=6, full_resweep_every_days=2)
+    assert worker.should_full_resweep(6, fast) is False
+    assert worker.should_full_resweep(7, fast) is True
+    # A fresh database's first sweep is FULL, and that is `plan_on_boot`'s decision (no
+    # history at all), covered in `test_scan_schedule.py`.
+
+
+def test_should_full_resweep_once_a_day():
+    """The old signature must not silently answer for an hour-of-day any more."""
+    import inspect
+
+    params = list(inspect.signature(worker.should_full_resweep).parameters)
+    assert params[0] == "sweeps_since_full"
+    assert "today" not in params
 
 
 def test_run_scan_full_resweep_flag_wins_over_the_env(temp_db, monkeypatch):

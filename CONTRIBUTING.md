@@ -263,9 +263,16 @@ the Kanban card, and a collision breaks all four at once. Read the registry — 
 
 ```bash
 # 0. allocate or confirm the T-number BEFORE branching (see §10)
+python3 scripts/number-registry.py --check                     # expect: ok, exit 0
 grep -rn 'T32' TASKS.md CONTRIBUTING.md README.md RUNNING.md   # expect: no hit at all
 git log --all --grep='T32'                                     # expect: nothing
 ```
+
+The first line is the one that catches what the greps cannot: it fails (exit 1) when two live
+Kanban cards claim one number, or when a live card's number already has a §3 row, and exit 2
+when it cannot read the board at all — never 0 in that case, because a check that cannot see
+the board must not call a number free. It is a **pre-flight, not a Docker gate** (`TASKS.md` is
+`.dockerignore`d and the Kanban runtime is host-only), so it belongs here, in step 0.
 
 If either line prints something the number is taken — even when the hit is only a forward-reference like
 §T29's *"§T30 candidates"*. Take `max+1` from the §3 index instead. Only then run step 1. (`T32` above is
@@ -344,6 +351,26 @@ because a list in two places drifts within a month. Allocate by reading §3, con
 record the number by adding the §3 row (§5). If §3 and any other document disagree about what a number
 means, §3 is right and the other document is the bug.
 
+**§3 cannot see a card that has not merged, and that is what
+[`docs/number-registry.md`](./docs/number-registry.md) is for (T76).** A §3 row lives on your branch
+until the merge, so a card that is open reserves nothing the next agent can read — which is how two
+cards each took the same next number on 2026-11-09, and how `T74`/`T75` came to exist twice on the
+board. The registry adds the half §3 cannot know: every number that is **in flight**, with its Kanban
+card, read from the `PRE-ASSIGNED NUMBER:` line in that card's prompt.
+
+- **Authority rule.** `TASKS.md` §3 wins for a **claimed** number; `docs/number-registry.md` wins for
+  an **in-flight** one. They are not two lists of the same thing — one is what merged, the other is
+  what is spoken for and has not.
+- **Before you allocate**, read it for `free` and read §3, then grep as above. A number listed
+  `in-flight` or `reserved` is taken even though it has no row.
+- **`python3 scripts/number-registry.py --check`** fails (exit 1) if two live cards claim one number,
+  or if a live card's number already has a §3 row. It is a **pre-flight**, not a Docker gate: `TASKS.md`
+  is `.dockerignore`d and the board is a host runtime, so an in-image check would have neither input.
+  Run it in step 0 below, beside the grep.
+- **`--write`** regenerates the file from `TASKS.md`, the board and git. The output is reproducible, so
+  a regeneration of an unchanged tree is no diff — and never hand-edit a row, because the next
+  regeneration would undo it silently.
+
 ### Reserving a number ahead of work
 
 Reserving is allowed and §T29 already relies on it: a card that defers work can claim a number for it
@@ -421,6 +448,13 @@ a Kanban card, a branch and a commit subject, and no registry row anywhere. Coll
 parallel case and the one this subsection adds: two branches, one base commit, no merge between them,
 so each card's reservation was invisible to the other by construction. In both, every individual card
 did what §10 asks. The rule is sound; it is the parallel case it did not cover.
+
+**The measurement is now a file instead of a habit.**
+[`docs/number-registry.md`](./docs/number-registry.md) reports every number as claimed, in
+flight, reserved or free, and `python3 scripts/number-registry.py --check` fails on the two
+failures above — two live cards on one number (`duplicate`), or a live card on a number §3
+already has a row for (`collision`). It reads the board, so it sees the parallel card that §3
+cannot; that is the whole reason it exists. Run it in step 0 of §9.
 
 **The branch name is not authoritative — the merge carries the number.** A branch named after a
 number you have not merged yet may end up carrying a different number: `feat/t38-notifier-e2e-proof`

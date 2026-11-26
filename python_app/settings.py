@@ -68,6 +68,27 @@ def _int_within(raw: Any, minimum: int, maximum: Optional[int] = None) -> int:
     return value
 
 
+def _float_within(raw: Any, minimum: float, maximum: Optional[float] = None) -> float:
+    """`raw` as a positive float inside `[minimum, maximum]`; raises `ValueError`.
+
+    The `hours` kind (§T78's interval). A whole number is stored as a float too, so the
+    comparison in `is_overridden()` cannot report `6` vs `6.0` as a user change.
+    """
+    if isinstance(raw, bool):
+        raise ValueError("expected a number, not a boolean")
+    try:
+        value = float(str(raw).strip()) if not isinstance(raw, (int, float)) else float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"expected a number, got {raw!r}") from None
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"expected a finite number, got {raw!r}")
+    if value < minimum:
+        raise ValueError(f"must be at least {minimum:g}, got {value:g}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"must be at most {maximum:g}, got {value:g}")
+    return value
+
+
 def _bool(raw: Any) -> int:
     """A checkbox/JSON boolean as `0`/`1`. Same vocabulary `config.py` parses."""
     if isinstance(raw, bool):
@@ -170,24 +191,137 @@ SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Declared for the page's shape, deliberately **not** implemented (§T67 owns that
-# card): the scanning knobs. A name here is intentionally absent from `SPECS`, so
-# `POST /api/settings {"scan.interval_days": 2}` is a 400 that names the namespace
-# instead of a write that would look like it worked and would never be read.
-RESERVED_SETTINGS: Dict[str, Dict[str, Any]] = {
-    "scan.interval_minutes": {"owner": "T67", "label": "Scan interval"},
-    "scan.crawl_depth": {"owner": "T67", "label": "Crawl depth"},
-    "scan.max_pages_per_target": {"owner": "T67", "label": "Pages per target"},
+# --- The scanning knobs (TASKS.md §T78) ---
+# These were declared above as *reserved* until the card that owns them; §T78 is that
+# card, so they are real fields now and `daemon_loop()` reads them at every sweep
+# (`worker.daemon_cadence()`), which is what makes a saved value take effect without a
+# restart. The two schedules are separate on purpose — the user asked for a cheap sweep
+# and a full sweep to be configurable independently:
+#
+#   scan_interval_hours            (CHEAP) how often an incremental sweep runs
+#   incremental_preferred_hour      (CHEAP) optional local hour to prefer; unset = as due
+#   full_resweep_every_days         (FULL)  the full-resweep cadence, in days
+#   full_preferred_hour             (FULL)  optional local hour to prefer; unset = as due
+#
+# Bounds are chosen so a saved value cannot make the schedule absurd: a 15-minute
+# interval is the floor (faster than a sweep takes to run), a year the ceiling; the
+# full resweep is at least a day (a full sweep more often than daily is what
+# `FULL_RESWEEP=1` is for) and at most 90 days — the window `scan_runs` is retained
+# for, so the cadence can always be proved from the history.
+SCAN_SPECS: Dict[str, Dict[str, Any]] = {
+    "scan_interval_hours": {
+        "key": "scan.scan_interval_hours",
+        "env": "SCAN_INTERVAL_HOURS",
+        "kind": "hours",
+        "minimum": 0.25,
+        "maximum": 168,
+        "label": "Incremental (cheap) sweep interval",
+        "unit": "hours",
+        "affects": (
+            "how often the daemon runs the cheap sweep that stops on already-stored "
+            "items; it is measured from the END of the last sweep, not from boot"
+        ),
+        "scope": "read by the daemon at every sweep — takes effect after the current wait",
+    },
+    "incremental_preferred_hour": {
+        "key": "scan.incremental_preferred_hour",
+        "env": "INCREMENTAL_PREFERRED_HOUR",
+        "kind": "hour",
+        "minimum": 0,
+        "maximum": 23,
+        "nullable": True,
+        "label": "Incremental sweep preferred hour",
+        "unit": "",
+        "affects": (
+            "an optional local hour (0-23) an incremental sweep is nudged forward to; "
+            "it can only delay a sweep past its interval, never pull one earlier"
+        ),
+        "scope": "read by the daemon at every sweep",
+    },
+    "full_resweep_every_days": {
+        "key": "scan.full_resweep_every_days",
+        "env": "FULL_RESWEEP_EVERY_DAYS",
+        "kind": "days",
+        "minimum": 1,
+        "maximum": 90,
+        "label": "Full resweep cadence",
+        "unit": "days",
+        "affects": (
+            "every page of every target is re-read once per this many days, which is "
+            "the only thing that refreshes a price drop or a sold flag; the sweeps "
+            "between are cheap"
+        ),
+        "scope": "read by the daemon at every sweep (the count of sweeps it means is "
+                 "derived from the interval)",
+    },
+    "full_preferred_hour": {
+        "key": "scan.full_preferred_hour",
+        "env": "FULL_PREFERRED_HOUR",
+        "kind": "hour",
+        "minimum": 0,
+        "maximum": 23,
+        "nullable": True,
+        "label": "Full resweep preferred hour",
+        "unit": "",
+        "affects": (
+            "an optional local hour (0-23) a full resweep is nudged forward to; it can "
+            "only delay the resweep past its cadence, never pull it earlier"
+        ),
+        "scope": "read by the daemon at every sweep",
+    },
 }
+
+# --- The watched items' re-check (TASKS.md §T82) ---
+# One field, on purpose. The pass's *rate limit* and its *removal rule* are safety
+# properties of the implementation (a bounded burst, and "one miss is not evidence");
+# what a user legitimately wants to change is how often their saved listings are looked
+# at, and the default is the 2 days they asked for. It lives in `scan.*` because it is
+# the same kind of thing as the two sweeps above --- when the daemon does work --- and
+# `worker.daemon_watchlist_interval()` reads it at every wake-up, so a saved value takes
+# effect without a restart (the §T66 rule, and §T78's precedent).
+WATCHLIST_SPECS: Dict[str, Dict[str, Any]] = {
+    "watchlist_rescan_hours": {
+        "key": "scan.watchlist_rescan_hours",
+        "env": "WATCHLIST_RESCAN_HOURS",
+        "kind": "hours",
+        "minimum": 0.25,
+        "maximum": 720,
+        "label": "Saved listings re-check interval",
+        "unit": "hours",
+        "affects": (
+            "how often each SAVED listing is re-read (its own page, one request per item) "
+            "to catch a price change or a removal; this is not a sweep and creates no "
+            "scan target. It is measured from the end of the last pass"
+        ),
+        "scope": "read by the daemon at every wake-up — takes effect after the current wait",
+    },
+}
+
+# `retention.*` and `scan.*` share one shape; `SPECS` stays the retention table so
+# every existing caller (`retention.effective_windows()`, the dry run, …) is unchanged,
+# and `ALL_SPECS` is the one lookup the generic read/write paths use.
+ALL_SPECS: Dict[str, Dict[str, Any]] = {**SPECS, **SCAN_SPECS, **WATCHLIST_SPECS}
+
+# Kept as a name nothing uses yet, and empty: a field a future card can *declare* and
+# leave unread, which `GET /api/settings` reports with `implemented: False`. §T78
+# implemented the three entries that used to sit here (`scan.interval_minutes`,
+# `scan.crawl_depth`, `scan.max_pages_per_target`) — see its §4 card for what replaced
+# them: an interval in *hours*, and two separate schedules.
+RESERVED_SETTINGS: Dict[str, Dict[str, Any]] = {}
 
 # Everything a client may see the *name* of: the implemented fields and the reserved
 # namespace. `GET /api/settings` reports `implemented: False` for the reserved ones.
-KNOWN_SETTINGS: List[str] = list(SPECS) + list(RESERVED_SETTINGS)
+KNOWN_SETTINGS: List[str] = list(ALL_SPECS) + list(RESERVED_SETTINGS)
 
 
 def namespaces() -> Dict[str, List[str]]:
-    """The namespace this module serves, and the one it only reserves."""
-    return {"retention": list(SPECS), "scan": list(RESERVED_SETTINGS)}
+    """The two namespaces this module serves, and the fields in each.
+
+    `scan` lists §T78's two sweeps **and** §T82's saved-listing re-check: they are the same
+    kind of field (when the daemon does work) and share the `hours`/`days`/`hour` kinds, so
+    the Options page renders them with one component.
+    """
+    return {"retention": list(SPECS), "scan": list(SCAN_SPECS) + list(WATCHLIST_SPECS)}
 
 
 # ---------------------------------------------------------------------------
@@ -196,11 +330,11 @@ def namespaces() -> Dict[str, List[str]]:
 
 
 def _spec(name: str) -> Dict[str, Any]:
-    spec = SPECS.get(name)
+    spec = ALL_SPECS.get(name)
     if spec is None:
         raise UnknownSetting(
             f"Unknown setting '{name}'. Known: {', '.join(KNOWN_SETTINGS)}"
-            f" (scan.* is reserved for a later card and cannot be set yet)."
+            + (" (the scan.* namespace has no such field)." if name.startswith("scan.") else "")
         )
     return spec
 
@@ -230,15 +364,23 @@ def env_default(name: str) -> Any:
 
 
 def clamp(name: str, raw: Any) -> Any:
-    """Validate/coerce one value for `name` into what the prune can survive.
+    """Validate/coerce one value for `name` into what its reader can survive.
 
-    Raises `ValueError` (with the field named) for junk or an out-of-range day
-    count, and `UnknownSetting` for a field that is not implemented — the caller
-    turns both into a 400.
+    Raises `ValueError` (with the field named) for junk or an out-of-range value, and
+    `UnknownSetting` for a field that does not exist — the caller turns both into a 400
+    and names the field.
+
+    `hours` is the one float kind (§T78's interval: `2.5` is a legal value, `"2.5"` is
+    the text a form sends); `hour` is the optional preferred hour, where an empty value
+    means "no preference" and is *stored as cleared* by the write path rather than
+    reaching here.
     """
     spec = _spec(name)
-    if spec["kind"] == "bool":
+    kind = spec["kind"]
+    if kind == "bool":
         return _bool(raw)
+    if kind == "hours":
+        return _float_within(raw, spec["minimum"], spec["maximum"])
     return _int_within(raw, spec["minimum"], spec["maximum"])
 
 
@@ -296,26 +438,34 @@ def describe(name: str) -> Dict[str, Any]:
     nothing" is the failure this whole card is about.
     """
     spec = _spec(name)
+    # §T82's re-check is a `scan.*` field too (same namespace, same kind as §T78's dials),
+    # so it is described by the same function and rendered by the same Options card.
+    is_scan = name in SCAN_SPECS or name in WATCHLIST_SPECS
     return {
         "name": name,
         "key": spec["key"],
-        "namespace": "retention",
+        "namespace": "scan" if is_scan else "retention",
         "implemented": True,
         "label": spec["label"],
         "unit": spec["unit"],
         "kind": spec["kind"],
-        "deletes": spec["deletes"],
-        "class": spec["card"],
+        # The two namespaces describe different consequences: a retention field
+        # *deletes* rows, a scan field changes *when the daemon runs*. One payload
+        # shape, two words for the same slot, so the page can render either.
+        "deletes": spec.get("deletes", ""),
+        "affects": spec.get("affects", ""),
+        "class": spec.get("card", ""),
         "minimum": spec["minimum"],
         "maximum": spec["maximum"],
+        "nullable": bool(spec.get("nullable", False)),
         "zero_means_forever": bool(spec.get("zero_means_forever", False)),
         "value": resolve(name),
         "env_default": env_default(name),
         "env_var": spec["env"],
         "overridden": is_overridden(name),
-        # Every retention field is resolved at call time, so none of them needs a
-        # restart. Stated per field rather than left to a comment: a future field
-        # that is *not* live must say so here, and the page will render the badge.
+        # Every field here is resolved at call time, so none of them needs a restart.
+        # Stated per field rather than left to a comment: a future field that is *not*
+        # live must say so here, and the page will render the badge.
         "live": True,
         "scope": spec["scope"],
     }
@@ -336,13 +486,19 @@ def describe_all() -> Dict[str, Any]:
     }
     return {
         "namespaces": namespaces(),
+        # `fields` keeps its pre-§T78 meaning — the retention matrix the Options page's
+        # Retention card renders — so nothing that already reads it has to change.
         "fields": {name: describe(name) for name in SPECS},
+        # `scan` is the daemon's cadence (§T78) plus §T82's saved-listing re-check — the
+        # same per-field shape, so one Options card renders all of them.
+        "scan": {name: describe(name) for name in list(SCAN_SPECS) + list(WATCHLIST_SPECS)},
         "reserved": reserved,
         # The precedence rule, stated in the payload so no client has to guess it.
         "precedence": (
             "A value saved here overrides the .env default (config.py) and is "
-            "resolved at call time, so it takes effect at the next prune and "
-            "survives a restart. Clear a field to hand it back to .env."
+            "resolved at call time, so it takes effect at the next prune (retention) "
+            "or the next sweep (scan) and survives a restart. Clear a field to hand "
+            "it back to .env."
         ),
     }
 
@@ -364,12 +520,10 @@ def save(values: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Body must be a JSON object of field -> value.")
     cleaned: Dict[str, Any] = {}
     for name, raw in values.items():
-        if name not in SPECS:
-            # This also answers the reserved namespace, so a card-2 client gets a
-            # message it can act on rather than a silent no-op.
+        if name not in ALL_SPECS:
+            # A reserved or typo'd field is a 400 that names it, never a silent no-op.
             raise UnknownSetting(
                 f"Unknown setting '{name}'. Known: {', '.join(KNOWN_SETTINGS)}"
-                f" (scan.* is reserved for a later card and cannot be set yet)."
             )
         if raw is None or (isinstance(raw, str) and raw.strip() == ""):
             cleaned[name] = None
@@ -383,7 +537,7 @@ def save(values: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"{name}: {exc}") from None
 
     for name, value in cleaned.items():
-        key = SPECS[name]["key"]
+        key = ALL_SPECS[name]["key"]
         if value is None:
             database.delete_app_setting(key)
         else:

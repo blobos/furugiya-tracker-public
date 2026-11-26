@@ -10,7 +10,19 @@ import {
 } from '../types';
 import { PLATFORM_SCAN_STATE_LABELS, describePlatformScanState } from '../utils/scanStatus';
 import { PLATFORM_CONFIGS } from '../data/platforms';
-import { MASTER_CATALOG } from '../data/catalog';
+// §T86: the brand dropdown's option list comes from `GET /api/brands` (passed in as
+// `brandRows`), never from `MASTER_CATALOG` — a compiled array cannot know about a brand added
+// on the Brands page. The pure half lives in `utils/brandDropdown.ts`.
+import {
+  BRAND_FILTER_ALL_LABEL,
+  BRAND_FILTER_ALL_VALUE,
+  BrandDropdownPayload,
+  BrandSourceState,
+  brandFilterOptions,
+  describeBrandSource,
+  disabledProps,
+  withSelectedBrand,
+} from '../utils/brandDropdown';
 import { SORT_OPTIONS, sortOption, toFeedSortKey } from '../utils/sortOptions';
 import {
   PRODUCT_CATEGORIES,
@@ -24,6 +36,23 @@ import { CURRENCY_LABELS, CURRENCY_OPTIONS, CURRENCY_SYMBOLS } from '../utils/cu
 // §T54: the toggle's label and tooltip live in one pure module with the rest of the sold-state
 // rules, so the wording the user reads and the predicate that acts on it cannot drift.
 import { SoldFilter, soldFilterHint, soldFilterLabel } from '../utils/soldState';
+// §T71: the footer renders the same control, so the button is one component rather than
+// two copies of this markup that would drift on the scope and the disabled rule.
+import { MarkAllSeenButton } from './MarkAllSeenButton';
+// §T81: the row's ARRANGEMENT (one dropdown group, chips, then the bulk action in a group of
+// its own) and its wording, as pure data — pinned by `toolbarLayout.test.ts`.
+import {
+  CONDITION_ALL_LABEL,
+  DROPDOWN_PANEL_LABEL,
+  ONLY_DETAILED_HINT,
+  SIZE_ALL_LABEL,
+  TOOLBAR_ACTION_GROUP_CLASSES,
+  TOOLBAR_ACTION_HINT,
+  TOOLBAR_ACTION_LABEL,
+  TOOLBAR_FILTER_GROUP_CLASSES,
+  dropdownRowsFor,
+  dropdownSummary,
+} from '../utils/toolbarLayout';
 // §T57: the rate's age and provenance, in one tested place (`src/utils/fxFreshness.test.ts`).
 import {
   describeRateFreshness,
@@ -53,7 +82,6 @@ import {
   Eye,
   EyeOff,
   Filter,
-  CheckCheck,
   RefreshCw,
   AlertTriangle,
   ChevronDown
@@ -62,10 +90,28 @@ import {
 interface FilterBarProps {
   searchTerm: string;
   onSearchChange: (value: string) => void;
+  /**
+   * §T83: the term the feed was **actually fetched with** — the committed one, not what is
+   * currently being typed. `undefined` (or equal to `searchTerm`) means the box and the
+   * request agree. When they differ the box is mid-debounce, and printing the typed text as
+   * if it were the applied search would claim rows the feed has not been asked for yet.
+   */
+  searchBasis?: string;
   selectedPlatform: PlatformType | 'all';
   onSelectPlatform: (platform: PlatformType | 'all') => void;
   selectedBrand: string;
   onSelectBrand: (brand: string) => void;
+  /**
+   * §T86: the brand options, straight from `GET /api/brands` — the rows themselves, not a
+   * `string[]`, so this component decides the labels and the umbrellas through the tested
+   * helper instead of a second copy of either rule.
+   *
+   * Read in `App.tsx` and passed down: one reader of the route, refetched on a view change and
+   * after the Brands page writes, so a brand added there appears here with no app reload.
+   */
+  brandRows: BrandDropdownPayload;
+  /** Whether that read is in flight, done, or failed — the three honest renders (§T86 d). */
+  brandSource: BrandSourceState;
   /**
    * §T53: the category filter is a **set**, not one value. An empty array means no
    * category constraint (what `'all'` used to mean), and the *All Items* checkbox's state
@@ -112,7 +158,16 @@ interface FilterBarProps {
   onToggleSoldFilter: () => void;
   /** How many of the loaded rows the SOLD badge marks — shown on the toggle, never a guess. */
   soldCount: number;
+  /**
+   * §T93 part 2: how many listings **this page** is showing. It is the Mark-all-seen
+   * button's count *and* the size of the write it performs — the label says "on this page",
+   * so the number and the words describe one set, and the reader can check both against the
+   * rows in front of them.
+   */
+  pageCount: number;
+  /** Unseen rows among the *loaded* rows — the "Hide Seen" chip's badge (§T71), not the button. */
   unseenCount: number;
+  /** How many rows this browser has marked seen (`localStorage['jdf_seen_items']`). */
   seenCount: number;
   onMarkAllAsViewed: () => void;
   /**
@@ -236,10 +291,14 @@ const ColumnCountInput: React.FC<{
 export const FilterBar: React.FC<FilterBarProps> = ({
   searchTerm,
   onSearchChange,
+  searchBasis,
   selectedPlatform,
   onSelectPlatform,
   selectedBrand,
   onSelectBrand,
+  // §T86: the brand options and the state of the read that produced them.
+  brandRows,
+  brandSource,
   selectedCategories,
   onSelectCategories,
   availableCategories,
@@ -265,6 +324,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   soldFilter,
   onToggleSoldFilter,
   soldCount,
+  pageCount,
   unseenCount,
   seenCount,
   onMarkAllAsViewed,
@@ -345,10 +405,62 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   const handleToggleAllCategories = () => onSelectCategories(toggleAllCategories(!allCategoriesChecked) as ProductCategory[]);
   const handleToggleCategory = (category: string) =>
     onSelectCategories(toggleCategory(selectedCategories, category) as ProductCategory[]);
-  const categoryMenuLabel = describeCategorySelection(selectedCategories);
 
-  // Brand catalog sorted alphabetically by display name.
-  const sortedBrands = [...MASTER_CATALOG].sort((a, b) => a.name.localeCompare(b.name));
+  /**
+   * §T81: Categories, Conditions and Sizes are ONE dropdown group, and this is its collapsed
+   * trigger. It is built from exactly the three states the three old controls already read —
+   * the §T53 category **set**, and the two single values where `'all'` means "no constraint" —
+   * so nothing about what either filter selects has moved. `dropdownRowsFor` keeps the old
+   * visibility rule: a field no listing in the feed provides gets no row at all.
+   */
+  const dropdownAvailable = {
+    conditions: availableConditions.length > 0,
+    sizes: availableSizes.length > 0,
+  };
+  const dropdownRows = dropdownRowsFor(dropdownAvailable);
+  const filteredDropdowns = useMemo(
+    () =>
+      dropdownSummary({
+        categories: selectedCategories,
+        categorySummary: describeCategorySelection(selectedCategories),
+        condition: selectedCondition,
+        size: selectedSize,
+        available: dropdownAvailable,
+      }),
+    // `dropdownAvailable` is rebuilt each render; its two booleans are the real inputs.
+    [selectedCategories, selectedCondition, selectedSize, availableConditions.length, availableSizes.length]
+  );
+
+  /**
+   * §T86: the brand options come from `GET /api/brands`, **not** from `MASTER_CATALOG`.
+   *
+   * The report: *"also brands added via the brand page aren't listed in the brands drop down
+   * menu."* The old list was a TypeScript array compiled into the bundle, so a brand created on
+   * the Brands page (§T74/T75) wrote to `brands` and changed nothing here — the dropdown, its
+   * count and the catalogue could all disagree. This is the mirror of §T70.
+   *
+   * The list is **passed in** (`brandRows`, read once in `App.tsx`) rather than fetched here,
+   * so there is one reader of `GET /api/brands` and the refetch is tied to the app's own view
+   * change and to the Brands page's writes — not to this component's mount. One fetch, one
+   * cache: the §T22-shaped rule §T74 already follows.
+   *
+   * `brandSourceStatus` keeps the three honest states apart, and all of them are rendered by
+   * `brandFilterOptions()`/`describeBrandSource()` in `utils/brandDropdown.ts`, where they are
+   * pinned under `tsx`: a read in flight shows no compiled list, a failed read says it failed,
+   * and an **empty successful** read says the catalogue is empty (§T22).
+   *
+   * §T70's umbrella rule is unchanged in effect — the sublabel's own option is still withdrawn
+   * — but it now runs on the server's rows inside `brandFilterOptions()`.
+   */
+  const brandOptionList = useMemo(
+    () => withSelectedBrand(brandFilterOptions(brandRows, brandSource), selectedBrand),
+    [brandRows, brandSource, selectedBrand]
+  );
+  /**
+   * The one sentence under the select. `null` for a healthy read — the options are the answer —
+   * and words for loading, failed and emptily-successful, so a short menu is never silent.
+   */
+  const brandSourceSentence = describeBrandSource(brandSource);
 
   // §T57: one sentence and one compact age line, from `utils/fxFreshness.ts` (so the wording
   // is tested under `tsx` and the control cannot invent its own). "every pull" is named
@@ -385,7 +497,11 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             id="input-listings-search"
             value={searchTerm}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search unified listings by title, Japanese keyword, category..."
+            /* §T83: the search is the SERVER's now — it reaches every page, not just the
+               loaded one — so the placeholder promises what actually happens: a title /
+               Japanese-title substring over the whole retained window, composed with the
+               brand and platform pills below. */
+            placeholder="Search every page by title or Japanese keyword..."
             className="w-full pl-10 pr-4 py-2.5 bg-[#131722] border border-[#232a3b] rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
           />
           {searchTerm && (
@@ -397,6 +513,16 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             >
               Clear
             </button>
+          )}
+          {/* §T83: while the box is ahead of the request (mid-debounce) say so, instead of
+              letting the previous result set look like the answer to what has been typed. */}
+          {searchBasis !== undefined && searchBasis !== searchTerm.trim() && (
+            <span
+              id="search-status"
+              className="absolute -bottom-4 left-1 text-[10px] text-slate-500"
+            >
+              {searchTerm.trim() ? 'searching…' : 'search cleared'}
+            </span>
           )}
         </div>
 
@@ -423,13 +549,37 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             onChange={(e) => onSelectBrand(e.target.value)}
             className="bg-[#131722] border border-[#232a3b] text-slate-200 text-xs rounded-xl px-3.5 py-2.5 min-w-0 max-w-full focus:outline-none focus:border-blue-500 cursor-pointer"
           >
-            <option value="all">All Designer Brands ({MASTER_CATALOG.length})</option>
-            {sortedBrands.map((b) => (
-              <option key={b.id} value={b.name}>
-                {b.name} ({b.japaneseName})
+            {/*
+              §T86: "All Designer Brands (51)" is now "All listings". The old label named a
+              list the control does not own and carried `MASTER_CATALOG.length` — a count that
+              disagreed with the database the options come from the moment they diverged. No
+              count is rendered: the options ARE the count, and the only honest source for one
+              would be the same list that is already on screen.
+            */}
+            <option value={BRAND_FILTER_ALL_VALUE}>{BRAND_FILTER_ALL_LABEL}</option>
+            {brandOptionList.map((b) => (
+              // `disabled` only on a placeholder (loading / failed / empty): a filter can never
+              // be set to a message, and `value` is always the brand's own spelling otherwise.
+              <option key={b.id} value={b.value} {...disabledProps(b)}>
+                {b.label}
               </option>
             ))}
           </select>
+
+          {/* §T86 acceptance (d): a failed or still-loading read is VISIBLE, not a silently
+              short menu. The same sentence the pure suite pins (`describeBrandSource`). */}
+          {brandSourceSentence && (
+            <span
+              id="brand-source-status"
+              role={brandSource.status === 'error' ? 'alert' : 'status'}
+              title={brandSourceSentence}
+              className={`text-[10px] whitespace-nowrap max-w-[16rem] truncate ${
+                brandSource.status === 'error' ? 'text-rose-300' : 'text-slate-500'
+              }`}
+            >
+              {brandSourceSentence}
+            </span>
+          )}
 
           {/* Sort By Dropdown — options and tooltips come from SORT_OPTIONS (§T20) */}
           <select
@@ -452,6 +602,22 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               </option>
             ))}
           </select>
+
+          {/* §T93 part 3: say WHICH scope the order has. Every mode but one is the server's
+              order over the whole filtered window — the report was that it sorted only the
+              shown page — so the reader is told the number they see is in global order. The
+              one exception says so instead of pretending (see `sortOptions.ts`). */}
+          <span
+            id="sort-scope"
+            className="text-[10px] font-mono text-slate-500 whitespace-nowrap"
+            title={
+              sortBy === 'unseen-first'
+                ? "'Unseen First' is applied to the listings currently loaded: whether you have seen an item is remembered by this browser, not by the server."
+                : 'Sorted by the server across every listing the filters match — not just this page.'
+            }
+          >
+            {sortBy === 'unseen-first' ? 'page only' : 'whole feed'}
+          </span>
 
           {/* §T20 acceptance (b): when the listed-date sort is active, say out loud how much
               of what is on screen actually has a published date. A blank `posted_at` falls
@@ -745,42 +911,66 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         })}
       </div>
 
-      {/* Row 3: Category checkbox menu & Feature Filters */}
-      <div className="flex items-center justify-between gap-3 flex-wrap pt-1">
-        {/* §T53: Category checkbox menu.
-            One collapsed control that says WHAT is selected (`All Items` / `2 of 5` keeps
-            the width predictable at 375px, and the full list is in the tooltip and the
-            panel), expanding into one checkbox per bucket. The five single-select pills it
-            replaced could express exactly one category; the user asked for checkboxes.
-            The *All Items* box is checked **iff every** bucket is checked — its state is
-            derived from `selectedCategories` (`isAllCategoriesChecked`), so the two can
-            never disagree. */}
+      {/* Row 3 (§T81): ONE dropdown group, then the filter chips, then the bulk action in a
+          group of its own.
+
+          Before this card the row held three unrelated things in two columns: the §T53
+          category button, the two condition/size `<select>`s beside it, and a chip row in
+          which "Mark all seen" sat shoulder to shoulder with the filter toggles — which is
+          the user's first complaint (*"Move 'Mark As Seen' so it's not mixed with the
+          filters"*). The three dropdown-style filters are now one control with three
+          labelled sections, and the bulk action is a separate, labelled group.
+
+          **No filter's meaning moved.** The chips and the panel call exactly the handlers
+          they called before; the category set (§T53), the two single values and the
+          "hidden when no listing provides the field" rule are all unchanged, and
+          `toolbarLayout.test.ts` pins the rule and the set algebra. */}
+      <div className="flex items-start justify-between gap-x-4 gap-y-2 flex-wrap pt-1">
+        {/* ---- Group 1: Categories · Conditions · Sizes, one dropdown ---- */}
+        {/* The design, chosen and justified: ONE combined panel, not three `<select>`s side by
+            side. Three side-by-side selects would still read as three separate controls (the
+            user's words name a single "drop down menu"), could not hold the §T53 category
+            CHECKBOX SET at all (a `<select multiple>` is a different interaction from the
+            one §T53 shipped), and would keep the row three widgets wide at 375px. One panel
+            puts all three under one trigger, keeps each row's existing widget, and is still
+            one widget wide when collapsed. */}
         <div className="relative" ref={categoryMenuRef}>
           <button
             type="button"
-            id="btn-category-menu"
+            id="btn-dropdown-filters"
             onClick={() => setCategoryMenuOpen((open) => !open)}
             aria-haspopup="true"
             aria-expanded={categoryMenuOpen}
-            aria-controls="category-menu"
+            aria-controls="dropdown-filters-menu"
+            aria-label={`${DROPDOWN_PANEL_LABEL}: ${filteredDropdowns.label}`}
             title={
-              `Categories: ${selectedCategories.length === 0 ? 'none selected' : describeCategorySelection(selectedCategories)}` +
-              ' — open to tick any combination'
+              `${DROPDOWN_PANEL_LABEL}: ${filteredDropdowns.label}` +
+              (filteredDropdowns.activeCount > 0
+                ? ` — narrowing on: ${filteredDropdowns.narrowed.join(', ')}`
+                : ' — nothing narrowed') +
+              '. Open to choose categories, condition and size.'
             }
             className={`px-3 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 border ${
-              selectedCategories.length > 0 && !allCategoriesChecked
+              filteredDropdowns.activeCount > 0
                 ? 'bg-blue-950/60 border-blue-500/50 text-blue-200'
                 : 'bg-[#141824] border-transparent text-slate-300 hover:text-slate-100 hover:bg-[#1c2233]'
             }`}
           >
             <Filter className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-            <span className="text-[11px] text-slate-400">Category:</span>
-            <span id="category-menu-label" className="max-w-[11rem] truncate">
-              {categoryMenuLabel}
+            {/* §T33 words, not colour: the button says WHAT is narrowed even before the
+                amber-and-blue state is read. A hidden row is never named (see
+                `dropdownSummary`). */}
+            <span id="dropdown-filters-label" className="max-w-[16rem] truncate">
+              {filteredDropdowns.label}
             </span>
-            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-black/30 text-slate-300">
-              {selectedCategories.length}/{PRODUCT_CATEGORIES.length}
-            </span>
+            {filteredDropdowns.activeCount > 0 && (
+              <span
+                className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-black/30 text-slate-200"
+                aria-hidden="true"
+              >
+                {filteredDropdowns.activeCount}
+              </span>
+            )}
             <ChevronDown
               className={`w-3 h-3 transition-transform ${categoryMenuOpen ? 'rotate-180' : ''}`}
               aria-hidden="true"
@@ -789,64 +979,118 @@ export const FilterBar: React.FC<FilterBarProps> = ({
 
           {categoryMenuOpen && (
             <div
-              id="category-menu"
+              id="dropdown-filters-menu"
               role="group"
-              aria-label="Category filter"
-              className="absolute z-30 mt-1.5 w-64 rounded-xl bg-[#131722] border border-[#283247] shadow-xl p-2 space-y-0.5"
+              aria-label={DROPDOWN_PANEL_LABEL}
+              className="absolute z-30 mt-1.5 left-0 w-72 rounded-xl bg-[#131722] border border-[#283247] shadow-xl p-2 space-y-1"
             >
-              {/* All Items: ticks every bucket, then clears them all. */}
-              <label
-                className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#1c2233] cursor-pointer border-b border-[#232a3b] mb-1"
-                title="All Items is checked exactly when every category is checked"
-              >
-                <input
-                  type="checkbox"
-                  id="checkbox-cat-all"
-                  checked={allCategoriesChecked}
-                  onChange={handleToggleAllCategories}
-                  className="accent-blue-500 w-3.5 h-3.5"
-                />
-                <span className="text-xs font-semibold text-slate-100">All Items</span>
-                <span className="ml-auto text-[10px] font-mono text-slate-500">
-                  {PRODUCT_CATEGORIES.length}/{PRODUCT_CATEGORIES.length}
-                </span>
-              </label>
-
-              {PRODUCT_CATEGORIES.map((cat) => {
-                const present = availableCategories.includes(cat);
-                return (
+              {/* ---- Categories: the §T53 checkbox SET, unchanged ---- */}
+              {dropdownRows.some((row) => row.key === 'categories') && (
+                <div role="group" aria-labelledby="dropdown-row-categories">
+                  <div className="flex items-center justify-between px-2 pt-1 pb-1 border-b border-[#232a3b] mb-1">
+                    <span id="dropdown-row-categories" className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Categories
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">
+                      {selectedCategories.length}/{PRODUCT_CATEGORIES.length}
+                    </span>
+                  </div>
+                  {/* All Items: ticks every bucket, then clears them all. Its `checked` is the
+                      DERIVED `isAllCategoriesChecked` state (§T53), never stored. */}
                   <label
-                    key={cat}
-                    className={`flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#1c2233] cursor-pointer ${present ? '' : 'opacity-60'}`}
-                    title={
-                      present
-                        ? PRODUCT_CATEGORY_LABELS[cat]
-                        : `${PRODUCT_CATEGORY_LABELS[cat]} — no rows in the current window`
-                    }
+                    className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#1c2233] cursor-pointer"
+                    title="All Items is checked exactly when every category is checked"
                   >
                     <input
                       type="checkbox"
-                      id={`checkbox-cat-${cat}`}
-                      checked={selectedCategories.includes(cat)}
-                      onChange={() => handleToggleCategory(cat)}
+                      id="checkbox-cat-all"
+                      checked={allCategoriesChecked}
+                      onChange={handleToggleAllCategories}
                       className="accent-blue-500 w-3.5 h-3.5"
                     />
-                    <span className="text-xs text-slate-200">{PRODUCT_CATEGORY_LABELS[cat]}</span>
-                    {!present && (
-                      <span className="ml-auto text-[10px] font-mono text-slate-500">none</span>
-                    )}
+                    <span className="text-xs font-semibold text-slate-100">All Items</span>
+                    <span className="ml-auto text-[10px] font-mono text-slate-500">
+                      {PRODUCT_CATEGORIES.length}/{PRODUCT_CATEGORIES.length}
+                    </span>
                   </label>
-                );
-              })}
+
+                  {PRODUCT_CATEGORIES.map((cat) => {
+                    const present = availableCategories.includes(cat);
+                    return (
+                      <label
+                        key={cat}
+                        className={`flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-[#1c2233] cursor-pointer ${present ? '' : 'opacity-60'}`}
+                        title={
+                          present
+                            ? PRODUCT_CATEGORY_LABELS[cat]
+                            : `${PRODUCT_CATEGORY_LABELS[cat]} — no rows in the current window`
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          id={`checkbox-cat-${cat}`}
+                          checked={selectedCategories.includes(cat)}
+                          onChange={() => handleToggleCategory(cat)}
+                          className="accent-blue-500 w-3.5 h-3.5"
+                        />
+                        <span className="text-xs text-slate-200">{PRODUCT_CATEGORY_LABELS[cat]}</span>
+                        {!present && (
+                          <span className="ml-auto text-[10px] font-mono text-slate-500">none</span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* ---- Conditions / Sizes: the same two single `<select>`s, each in its own
+                  labelled section and only when a listing in the feed provides the field. ---- */}
+              {dropdownRows
+                .filter((row) => row.key !== 'categories')
+                .map((row) => {
+                  const isCondition = row.key === 'conditions';
+                  const allLabel = isCondition ? CONDITION_ALL_LABEL : SIZE_ALL_LABEL;
+                  return (
+                    <div key={row.key} role="group" aria-labelledby={`dropdown-row-${row.key}`}>
+                      <div className="flex items-center justify-between px-2 pt-1.5 pb-1 border-b border-[#232a3b] mb-1">
+                        <span id={`dropdown-row-${row.key}`} className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                          {row.label}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          {(isCondition ? selectedCondition : selectedSize) === 'all' ? 'any' : 'narrowed'}
+                        </span>
+                      </div>
+                      <select
+                        id={isCondition ? 'select-condition-filter' : 'select-size-filter'}
+                        value={isCondition ? selectedCondition : selectedSize}
+                        onChange={(e) =>
+                          isCondition ? onSelectCondition(e.target.value) : onSelectSize(e.target.value)
+                        }
+                        aria-label={row.label}
+                        className="w-full bg-[#10141e] border border-[#232a3b] text-slate-200 text-xs rounded-lg px-2 py-1.5 focus:outline-none focus:border-blue-500 cursor-pointer"
+                      >
+                        <option value="all">{allLabel}</option>
+                        {(isCondition ? availableConditions : availableSizes).map((value) => (
+                          <option key={value} value={value}>{value}</option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
 
               <div className="flex items-center justify-between pt-1.5 mt-1 border-t border-[#232a3b]">
                 <button
                   type="button"
                   id="btn-category-clear"
-                  onClick={() => onSelectCategories([])}
+                  onClick={() => {
+                    onSelectCategories([]);
+                    if (dropdownAvailable.conditions) onSelectCondition('all');
+                    if (dropdownAvailable.sizes) onSelectSize('all');
+                  }}
+                  title="Clear every row of this panel: all categories, All Conditions, All Sizes"
                   className="text-[11px] text-slate-400 hover:text-slate-200 px-2 py-1"
                 >
-                  Clear
+                  Clear all
                 </button>
                 <button
                   type="button"
@@ -861,41 +1105,14 @@ export const FilterBar: React.FC<FilterBarProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {/* Condition & Size filters — only shown when at least one listing
-              actually provides these fields (e.g. Mercari cards don't, so they
-              stay hidden until consignment data with condition/size exists). */}
-          {availableConditions.length > 0 && (
-            <select
-              id="select-condition-filter"
-              value={selectedCondition}
-              onChange={(e) => onSelectCondition(e.target.value)}
-              className="bg-[#131722] border border-[#232a3b] text-slate-200 text-xs rounded-xl px-3 py-1.5 focus:outline-none focus:border-blue-500 cursor-pointer"
-            >
-              <option value="all">All Conditions</option>
-              {availableConditions.map((c) => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
-          )}
-
-          {availableSizes.length > 0 && (
-            <select
-              id="select-size-filter"
-              value={selectedSize}
-              onChange={(e) => onSelectSize(e.target.value)}
-              className="bg-[#131722] border border-[#232a3b] text-slate-200 text-xs rounded-xl px-3 py-1.5 focus:outline-none focus:border-blue-500 cursor-pointer"
-            >
-              <option value="all">All Sizes</option>
-              {availableSizes.map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
-          )}
-        </div>
-
-        {/* Quick Toggles: Price Drops, New Arrivals, Watchlist, Hide Seen */}
-        <div className="flex items-center gap-2 flex-wrap">
+        {/* ---- Group 2: the filter chips, ALWAYS rendered ---- */}
+        {/* §T81 report 2. There is no reveal toggle and there never was one on this row
+            (measured: 0 hits for a "visible filters" control in `src/`), so nothing had to be
+            deleted — but "Only Detailed" was the chip the user meant, and the guarantee is
+            now explicit: the chips are rendered unconditionally and the group WRAPS when it
+            does not fit instead of hiding a control that still filters when it is out of
+            sight. `TOOLBAR_FILTER_GROUP_CLASSES` carries the `flex-wrap`. */}
+        <div className={TOOLBAR_FILTER_GROUP_CLASSES}>
           <button
             type="button"
             id="btn-filter-hide-seen"
@@ -914,16 +1131,21 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             </span>
           </button>
 
+          {/* "Only Detailed" (§T81 report 2): a filter CHIP, always on screen, never behind a
+              toggle. Its predicate and wording are unchanged — `ONLY_DETAILED_HINT` is
+              `main`'s tooltip word for word, and what it hides is pinned by
+              `onlyDetailedHides()` in `toolbarLayout.test.ts`. */}
           <button
             type="button"
             id="btn-filter-hide-no-condition"
             onClick={onToggleHideNoCondition}
+            aria-pressed={hideNoCondition}
             className={`px-2.5 py-1 rounded-md text-xs font-medium border flex items-center gap-1.5 transition-colors ${
               hideNoCondition 
                 ? 'bg-slate-800/80 border-slate-500/60 text-slate-200 ring-1 ring-slate-500/30' 
                 : 'bg-[#141824] border-[#232b3d] text-slate-400 hover:text-slate-200'
             }`}
-            title="Hide items that have no condition/detail info — Mercari/Rakuten rows are exempt, because their search cards never carry a condition (§T22)"
+            title={ONLY_DETAILED_HINT}
           >
             <Filter className="w-3.5 h-3.5 text-slate-400" />
             <span>Only Detailed</span>
@@ -958,23 +1180,11 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             )}
           </button>
 
-          {unseenCount > 0 && (
-            <button
-              type="button"
-              id="btn-mark-all-seen"
-              onClick={onMarkAllAsViewed}
-              className="px-2 py-1 rounded-md text-xs font-medium bg-[#141824] hover:bg-slate-800 border border-[#232b3d] text-slate-400 hover:text-slate-200 flex items-center gap-1 transition-colors"
-              title="Mark all current items as seen"
-            >
-              <CheckCheck className="w-3.5 h-3.5 text-slate-400" />
-              <span>Mark All Seen</span>
-            </button>
-          )}
-
           <button
             type="button"
             id="btn-filter-price-drop"
             onClick={onTogglePriceDrop}
+            aria-pressed={priceDropOnly}
             className={`px-2.5 py-1 rounded-md text-xs font-medium border flex items-center gap-1.5 transition-colors ${
               priceDropOnly 
                 ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300' 
@@ -989,6 +1199,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             type="button"
             id="btn-filter-new-only"
             onClick={onToggleNewOnly}
+            aria-pressed={newOnly}
             className={`px-2.5 py-1 rounded-md text-xs font-medium border flex items-center gap-1.5 transition-colors ${
               newOnly 
                 ? 'bg-blue-950/70 border-blue-500/50 text-blue-300' 
@@ -1003,6 +1214,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             type="button"
             id="btn-filter-watchlist"
             onClick={onToggleWatchlistOnly}
+            aria-pressed={watchlistOnly}
             className={`px-2.5 py-1 rounded-md text-xs font-medium border flex items-center gap-1.5 transition-colors ${
               watchlistOnly 
                 ? 'bg-amber-950/70 border-amber-500/50 text-amber-300' 
@@ -1012,6 +1224,31 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             <Bookmark className="w-3.5 h-3.5 text-amber-400" />
             <span>Saved Watchlist</span>
           </button>
+        </div>
+
+        {/* ---- Group 3: the bulk ACTION, in a group of its own (§T81 report 1) ---- */}
+        {/* The user's words: *"Move 'Mark As Seen' so it's not mixed with the filters."* §T71
+            already gave the button a treatment that is not a chip's (outlined amber, a counted
+            label — `SEEN_ACTION_CLASSES`); what it could not fix was that it was rendered
+            INSIDE the chips' `<div>`. It is now its own group with a left rule, a wider gap and
+            a worded label (`Bulk action`), so the row reads as *filters | action*.
+
+            The component, the `#btn-mark-all-seen` id and the `onMarkAllAsViewed` handler are
+            §T71's. The count is §T93's: `pageCount` — the rows this page is showing — because
+            that is the set the handler writes, and the label now says "on this page". §T81's
+            card explicitly leaves the footer instance to §T71. */}
+        <div className={TOOLBAR_ACTION_GROUP_CLASSES} title={TOOLBAR_ACTION_HINT}>
+          <span
+            id="toolbar-action-label"
+            className="text-[10px] font-semibold uppercase tracking-wide text-amber-300/80"
+          >
+            {TOOLBAR_ACTION_LABEL}
+          </span>
+          <MarkAllSeenButton
+            id="btn-mark-all-seen"
+            pageCount={pageCount}
+            onMarkAllSeen={onMarkAllAsViewed}
+          />
         </div>
       </div>
     </div>
