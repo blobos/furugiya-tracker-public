@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Japanese Designer Fashion Tracker & Dashboard</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700&family=Noto+Sans+JP:wght@300;400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Top Navigation -->
+        <header class="app-header">
+            <div class="header-left">
+                <div class="brand-monogram">JDF</div>
+                <div>
+                    <h1 class="header-title">ARCHIVAL FASHION TRACKER</h1>
+                    <p class="header-subtitle">Mercari Japan & Rakuten Used Brand Intelligence</p>
+                </div>
+            </div>
+
+            <div class="header-actions">
+                <div id="scan-status-pill" class="status-pill status-idle">
+                    <span class="status-dot"></span>
+                    <span id="scan-status-text">Status: Idle</span>
+                </div>
+                <button id="btn-trigger-scan" class="btn btn-primary" onclick="triggerScan()">
+                    <span class="btn-icon">⚡</span> Scan Now
+                </button>
+            </div>
+        </header>
+
+        <!-- Human-in-the-loop CAPTCHA banner (hidden unless a challenge is pending) -->
+        <div id="captcha-banner" class="captcha-banner" style="display: none;">
+            <div class="captcha-banner-content">
+                <span class="captcha-banner-icon">🛡️</span>
+                <div>
+                    <strong>CAPTCHA / anti-bot challenge detected</strong>
+                    <span id="captcha-banner-detail" class="captcha-banner-detail"></span>
+                </div>
+                <button id="btn-captcha-solve" class="btn btn-primary" onclick="toggleSolvePanel()">🔓 Solve live</button>
+                <a id="captcha-banner-link" href="#" target="_blank" rel="noopener" class="btn btn-secondary">Challenge page</a>
+                <button id="btn-captcha-cancel" class="btn btn-secondary" onclick="cancelCaptcha()">✕ Give up</button>
+                <button id="btn-captcha-ack" class="btn btn-primary" onclick="ackCaptcha()">✓ I'm Done — Resume</button>
+            </div>
+            <div id="captcha-solve-panel" style="display: none;"><iframe id="captcha-solve-frame" title="Live scan browser (noVNC)" src="about:blank"></iframe></div>
+        </div>
+
+        <!-- Runtime CAPTCHA-help policy: always visible so the solve surface can be switched on -->
+        <div id="captcha-policy-bar" class="captcha-banner">
+            <div class="captcha-banner-content">
+                <span class="captcha-banner-icon">🛡️</span>
+                <div>
+                    <strong id="captcha-policy-label">CAPTCHA help: OFF</strong>
+                    <span class="captcha-banner-detail">When ON, an anti-bot challenge pauses the scan so you can solve it in the live browser panel above.</span>
+                </div>
+                <button id="btn-captcha-policy" class="btn btn-secondary" onclick="toggleCaptchaPolicy()">Turn ON</button>
+            </div>
+        </div>
+
+        <!-- Targets the backend skipped, with the reason (from /api/scan/status) -->
+        <div id="blocked-panel" class="captcha-banner" style="display: none;">
+            <div class="captcha-banner-content">
+                <span class="captcha-banner-icon">⛔</span>
+                <div>
+                    <strong id="blocked-panel-title">Skipped by the anti-bot guard</strong>
+                    <div id="blocked-panel-list"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Metric Cards Grid -->
+        <section class="metrics-grid">
+            <div class="metric-card">
+                <div class="metric-label">Tracked Brands</div>
+                <div class="metric-value" id="stat-brands">{{ stats.total_brands }}</div>
+                <div class="metric-sub">Avant-garde & archival labels</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-label">Active Targets</div>
+                <div class="metric-value" id="stat-targets">{{ stats.total_targets }}</div>
+                <div class="metric-sub">Mercari, Rakuten & consignment</div>
+            </div>
+            <div class="metric-card">
+                <div class="metric-label">Indexed Listings</div>
+                <div class="metric-value" id="stat-listings">{{ stats.total_listings }}</div>
+                <div class="metric-sub">Total tracked items</div>
+            </div>
+            <div class="metric-card highlight-card">
+                <div class="metric-label">New Arrivals (24h)</div>
+                <div class="metric-value" id="stat-new">{{ stats.new_today }}</div>
+                <div class="metric-sub">Discovered in recent cycle</div>
+            </div>
+            <div class="metric-card alert-card">
+                <div class="metric-label">Price Drops</div>
+                <div class="metric-value" id="stat-drops">{{ stats.total_price_drops }}</div>
+                <div class="metric-sub">Markdowns detected</div>
+            </div>
+        </section>
+
+        <!-- Main Navigation Tabs -->
+        <nav class="tab-nav">
+            <button class="tab-btn active" onclick="switchTab('feed')">Unified Listings Feed (<span id="feed-count">0</span>)</button>
+            <button class="tab-btn" onclick="switchTab('brands')">Brand Catalog & Quick Launch</button>
+            <button class="tab-btn" onclick="switchTab('drops')">Price Reductions</button>
+            <button class="tab-btn" onclick="switchTab('builder')">Query Builder</button>
+            <button class="tab-btn" onclick="switchTab('targets')">All Targets (220+)</button>
+        </nav>
+
+        <!-- Tab 1: Unified Listings Feed -->
+        <div id="tab-feed" class="tab-pane active">
+            <div class="pane-toolbar">
+                <div class="filter-group">
+                    <label for="feed-platform" class="toolbar-label">Platform:</label>
+                    <select id="feed-platform" class="select-input" onchange="loadFeed()">
+                        <option value="">All Marketplaces</option>
+                        <option value="mercari">Mercari Japan</option>
+                        <option value="rakuten">Rakuten Used</option>
+                        <option value="kindal">Kindal</option>
+                        <option value="trefac">Trefac Style</option>
+                    </select>
+                </div>
+                <div class="filter-group">
+                    <span class="toolbar-hint">Unified feed showing photo, price, direct link, and detection date</span>
+                </div>
+            </div>
+            <div id="feed-grid" class="feed-grid">
+                <!-- Dynamically injected listing cards -->
+            </div>
+        </div>
+
+        <!-- Tab 2: Brand Catalog & Quick Launch -->
+        <div id="tab-brands" class="tab-pane">
+            <div class="pane-toolbar">
+                <input type="text" id="brand-search" class="search-input" placeholder="Search brands (e.g., Yohji, Mihara Yasuhiro, Beautiful People)..." oninput="filterBrands()">
+                <div class="filter-group">
+                    <span class="toolbar-hint">Click buttons to launch direct search pre-filtered by <b>Newest Arrivals</b></span>
+                </div>
+            </div>
+
+            <div class="brand-grid" id="brand-grid">
+                <!-- Populated via JS -->
+            </div>
+        </div>
+
+        <!-- Tab 3: Price Drops -->
+        <div id="tab-drops" class="tab-pane">
+            <div class="pane-toolbar">
+                <p class="toolbar-hint">Listings with recorded markdowns between consecutive scans</p>
+                <button class="btn btn-secondary" onclick="loadPriceDrops()">Refresh</button>
+            </div>
+            <div class="listing-grid" id="drops-grid">
+                <!-- Populated via JS -->
+            </div>
+        </div>
+
+        <!-- Tab 4: Query Builder -->
+        <div id="tab-builder" class="tab-pane">
+            <div class="builder-layout">
+                <div class="builder-card">
+                    <h2 class="section-title">Dynamic URL Query Builder</h2>
+                    <p class="section-desc">Generate exact Mercari or Rakuten search URLs with taxonomy IDs and exclusion keywords.</p>
+
+                    <div class="form-group">
+                        <label>Platform</label>
+                        <select id="qb-platform" class="select-input" onchange="updateBuilderPreview()">
+                            <option value="mercari">Mercari Japan (jp.mercari.com)</option>
+                            <option value="rakuten">Rakuten Japan (search.rakuten.co.jp)</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Brand Preset (Quick fill)</label>
+                        <select id="qb-brand-select" class="select-input" onchange="fillBuilderFromBrand()">
+                            <option value="">-- Choose Brand --</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Brand Name</label>
+                        <input type="text" id="qb-brand" class="text-input" placeholder="e.g., Mihara Yasuhiro" oninput="updateBuilderPreview()">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Mercari Brand ID(s) (Comma-separated)</label>
+                        <input type="text" id="qb-brand-ids" class="text-input" placeholder="e.g., 4059,24353" oninput="updateBuilderPreview()">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Category ID</label>
+                        <input type="text" id="qb-cat" class="text-input" placeholder="e.g., 3088 (Tops) or 2 (Men's)" oninput="updateBuilderPreview()">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Search Keyword</label>
+                        <input type="text" id="qb-keyword" class="text-input" placeholder="Keyword or Japanese alternate" oninput="updateBuilderPreview()">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Exclude Keywords (Comma-separated)</label>
+                        <input type="text" id="qb-exclude" class="text-input" placeholder="e.g., zara, gu, -gideal" oninput="updateBuilderPreview()">
+                    </div>
+
+                    <div class="form-group">
+                        <label>Sort Order</label>
+                        <select id="qb-sort" class="select-input" onchange="updateBuilderPreview()">
+                            <option value="date">Newest Arrivals First (created_time / s=4)</option>
+                            <option value="price">Lowest Price First (price / s=2)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="builder-preview-card">
+                    <h3 class="preview-title">Generated Search Query URL</h3>
+                    <div class="url-box" id="qb-url-box">https://jp.mercari.com/search?sort=created_time&order=desc</div>
+
+                    <div class="preview-actions">
+                        <a id="qb-launch-btn" href="#" target="_blank" class="btn btn-primary">Launch in New Tab ↗</a>
+                        <button class="btn btn-secondary" onclick="copyBuilderUrl()">Copy URL</button>
+                    </div>
+
+                    <div class="parameter-breakdown">
+                        <h4>Parameters Applied</h4>
+                        <ul id="qb-params-list">
+                            <li>Sort: Newest arrivals descending</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 5: All Targets Table -->
+        <div id="tab-targets" class="tab-pane">
+            <div class="pane-toolbar">
+                <input type="text" id="targets-search" class="search-input" placeholder="Filter targets..." oninput="filterTargetsTable()">
+                <div class="target-stats" id="targets-count-label">220+ Targets Loaded</div>
+            </div>
+            <div class="table-container">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Platform</th>
+                            <th>Brand</th>
+                            <th>Label / Query</th>
+                            <th>Sort</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody id="targets-table-body">
+                        <!-- Populated via JS -->
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>

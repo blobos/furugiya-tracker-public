@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# The `systemd --user` entry point for the agent-log monitor (T117).
+#
+# A shell wrapper so a unit can name one stable path even if the interpreter or the
+# checkout moves, and so the `python3 scripts/agent-log-alert.py` call the runbook
+# documents is literally what the timer runs. Everything is in the Python module; this
+# file exists to be an ExecStart target and to resolve the repo root from ~/.clinerules'
+# convention (`/home/a/projects/furugiya_cross-site_aggregator`).
+#
+#   systemctl --user start agent-log-alert.service
+#   systemctl --user list-timers agent-log-alert.timer
+#
+# Exit 0 quiet / 1 finding / 2 blind -- passed straight through, because the unit sets
+# `SuccessExitStatus=0 1` and a `2` must still be visible as a failed unit.
+set -euo pipefail
+
+REPO="${AGENT_LOG_ALERT_REPO:-/home/a/projects/furugiya_cross-site_aggregator}"
+
+if [[ ! -f "$REPO/scripts/agent-log-alert.py" ]]; then
+  echo "agent-log-alert: cannot find $REPO/scripts/agent-log-alert.py (set AGENT_LOG_ALERT_REPO)" >&2
+  exit 2
+fi
+
+# `--install-units` writes and enables the timers this repo documents (T117), so the
+# runbook's copy-paste block and the installed units cannot drift apart. It is the ONLY
+# subcommand that writes outside the logs, and it needs no sudo: these are `--user` units.
+if [[ "${1:-}" == "--install-units" ]]; then
+  unit_dir="$HOME/.config/systemd/user"
+  mkdir -p "$unit_dir"
+  write() { printf '%s\n' "$2" > "$unit_dir/$1"; echo "wrote $unit_dir/$1"; }
+  write agent-log-alert.service "[Unit]
+Description=Alert on the agent's own log failures, and on the logs falling silent (T117)
+Documentation=file://$REPO/docs/runbooks/agent-log-hygiene.md
+
+[Service]
+Type=oneshot
+ExecStart=$REPO/scripts/agent-log-alert
+# 0 = quiet, 1 = a finding (an alert, not a failure), 2 = the monitor itself is blind.
+# \`2\` is deliberately NOT listed, so a blind monitor still shows as a failed unit.
+SuccessExitStatus=0 1"
+  write agent-log-alert.timer "[Unit]
+Description=Run the agent-log monitor every 15 minutes (T117)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target"
+  write agent-log-rotate.service "[Unit]
+Description=Rotate the kanban CLI hook log, keeping 3 gzipped generations (T117)
+Documentation=file://$REPO/docs/runbooks/agent-log-hygiene.md
+
+[Service]
+Type=oneshot
+ExecStart=$REPO/scripts/agent-log-alert --rotate"
+  write agent-log-rotate.timer "[Unit]
+Description=Weekly rotation of ~/.cline/data/logs/hooks.jsonl (T117)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+  systemctl --user daemon-reload
+  systemctl --user enable --now agent-log-alert.timer agent-log-rotate.timer
+  systemctl --user list-timers agent-log-alert.timer agent-log-rotate.timer --no-pager
+  exit 0
+fi
+
+exec python3 "$REPO/scripts/agent-log-alert.py" "$@"
