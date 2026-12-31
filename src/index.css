@@ -1,0 +1,419 @@
+@import "tailwindcss";
+
+/* §T149: the header monogram contains a CJK glyph this app previously had no
+   font coverage for, so on a system without a CJK serif the logo painted tofu.
+   This face is self-hosted (no network, no system font needed) and subsetted to
+   exactly the two glyphs the badge paints: 古 (U+53E4) and i (U+69), 1,068 bytes,
+   Noto Serif JP 700. The badge's stack names it second — after the display face,
+   before the system JP faces and generic `serif` — and the `unicode-range` keeps
+   it from ever being picked for other text.
+
+   §T149 built this file for `古I` and declared `U+53E4, U+49`. §T169 then changed
+   the monogram to `古i` (lowercase i), which left the local face as an offline
+   backstop for 古 only: U+69 was outside the range, so with the CDN blocked the
+   `i` painted from a system Latin serif instead of from this file. **§T175 moved
+   the range and re-cut the file for 古 + i**, and dropped U+49 — nothing renders a
+   capital `I` in this face, and keeping it measured 1,144 bytes against 1,068.
+   Both characters are now offline-proof, not one of two.
+
+   Vite inlines the woff2 into the built CSS as a `data:` URI, so there is still
+   **no font request of any kind** for this face — the file is in the stylesheet. */
+@font-face {
+  font-family: "FuruIndexMonogram";
+  src: url("./fonts/furuindex-monogram.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+53E4, U+69;
+}
+
+/* §T184: Pair B's badge is Hachi Maru Pop, which ships only a 400 face. `font-bold` is
+   synthesised; this 1 px outline is the measured extra weight at 25 px (ink
+   36.14 × 25.52 px inside the 40.5 px content box). paint-order keeps the fill
+   on top of the stroke so the counters stay open.
+
+   Named `.badge-stroke` and named by the badge's own class list (`LOCKUP_STACKS`
+   in `src/utils/brandLockup.ts`), so the measurement lives in one stylesheet rule
+   rather than in a stack of arbitrary-value utilities. **No `font-synthesis: none`
+   anywhere in this file**: it would silently undo the synthesised bold, and
+   `brandLockup.test.ts` pins its absence for that reason. */
+.badge-stroke {
+  -webkit-text-stroke: 1px currentColor;
+  paint-order: stroke fill;
+}
+
+/* Thin text stroke for legibility of text rendered directly on listing photos.
+   This replaces image-covering gradient overlays so the photo stays fully
+   visible while caption text remains readable. */
+.text-stroke-thin {
+  -webkit-text-stroke: 2.5px rgba(0, 0, 0, 0.7);
+  paint-order: stroke fill;
+}
+
+/* ============================================================================
+   Theme support: dark (default), oled (true #000000), light
+   ============================================================================ */
+
+html,
+body {
+  background-color: #0b0c10;
+  color-scheme: dark;
+}
+
+/* ----------------------------------------------------------------------------
+   OLED Dark (data-theme="oled")
+   ---------------------------------------------------------------------------- */
+
+html[data-theme="oled"],
+html[data-theme="oled"] body {
+  background-color: #000000;
+  color-scheme: dark;
+}
+
+html[data-theme="oled"] {
+  --color-slate-800: #111116;
+  --color-slate-900: #060608;
+  --color-slate-950: #000000;
+}
+
+/* Deepest / canvas backgrounds -> #000000 */
+html[data-theme="oled"] .bg-\[\#090b10\],
+html[data-theme="oled"] .bg-\[\#0b0c10\],
+html[data-theme="oled"] .bg-\[\#0b0e15\],
+html[data-theme="oled"] .bg-\[\#0c0f17\],
+html[data-theme="oled"] .bg-\[\#0d1017\],
+html[data-theme="oled"] .bg-\[\#0f131b\],
+html[data-theme="oled"] .bg-\[\#0f131c\] {
+  background-color: #000000;
+}
+
+/* Translucent dark backgrounds */
+html[data-theme="oled"] .bg-\[\#0d1017\]\/40 {
+  background-color: rgba(0, 0, 0, 0.4);
+}
+html[data-theme="oled"] .bg-\[\#0f1622\]\/80 {
+  background-color: rgba(0, 0, 0, 0.85);
+}
+html[data-theme="oled"] .bg-\[\#11141b\]\/90 {
+  background-color: rgba(0, 0, 0, 0.92);
+}
+html[data-theme="oled"] .bg-\[\#11141b\]\/95 {
+  background-color: rgba(0, 0, 0, 0.96);
+}
+html[data-theme="oled"] .bg-\[\#181e2b\]\/95 {
+  background-color: rgba(14, 14, 18, 0.96);
+}
+
+/* Card / panel surfaces -> #060608 */
+html[data-theme="oled"] .bg-\[\#10141d\],
+html[data-theme="oled"] .bg-\[\#10141e\],
+html[data-theme="oled"] .bg-\[\#11141d\],
+html[data-theme="oled"] .bg-\[\#121622\],
+html[data-theme="oled"] .bg-\[\#131722\],
+html[data-theme="oled"] .bg-\[\#141822\],
+html[data-theme="oled"] .bg-\[\#141824\],
+html[data-theme="oled"] .bg-\[\#151924\],
+html[data-theme="oled"] .bg-\[\#161b26\],
+html[data-theme="oled"] .bg-\[\#161b27\],
+html[data-theme="oled"] .bg-\[\#161b2a\],
+html[data-theme="oled"] .bg-\[\#171b26\] {
+  background-color: #060608;
+}
+
+/* Elevated control / input / button surfaces -> #0e0e12 */
+html[data-theme="oled"] .bg-\[\#181e2b\],
+html[data-theme="oled"] .bg-\[\#1a202e\],
+html[data-theme="oled"] .bg-\[\#1a2333\],
+html[data-theme="oled"] .bg-\[\#1b2230\],
+html[data-theme="oled"] .bg-\[\#1c2231\],
+html[data-theme="oled"] .bg-\[\#1d2332\],
+html[data-theme="oled"] .bg-\[\#1e2433\],
+html[data-theme="oled"] .bg-\[\#1e2535\],
+html[data-theme="oled"] .bg-\[\#1f2638\],
+html[data-theme="oled"] .bg-\[\#232b3d\],
+html[data-theme="oled"] .bg-\[\#2b354c\] {
+  background-color: #0e0e12;
+}
+
+/* Focus / ring-offset */
+html[data-theme="oled"] .focus\:bg-\[\#1b2230\]:focus {
+  background-color: #121218;
+}
+html[data-theme="oled"] .focus-visible\:ring-offset-\[\#11141b\]:focus-visible {
+  --tw-ring-offset-color: #000000;
+}
+
+/* Hover surfaces -> #17171f */
+html[data-theme="oled"] .hover\:bg-\[\#161b2a\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#181d2a\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#181e2b\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#1b2130\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#1c2233\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#232b3d\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#252d40\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#25324a\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#273045\]:hover,
+html[data-theme="oled"] .hover\:bg-\[\#283247\]:hover {
+  background-color: #17171f;
+}
+html[data-theme="oled"] .hover\:bg-\[\#181e2b\]\/60:hover {
+  background-color: rgba(23, 23, 31, 0.6);
+}
+
+/* Subtle borders -> #1c1c24 */
+html[data-theme="oled"] .border-\[\#191f2c\],
+html[data-theme="oled"] .border-\[\#1e2536\],
+html[data-theme="oled"] .border-\[\#1f2430\],
+html[data-theme="oled"] .border-\[\#1f2638\],
+html[data-theme="oled"] .border-\[\#202738\],
+html[data-theme="oled"] .border-\[\#22293b\],
+html[data-theme="oled"] .border-\[\#222a3b\],
+html[data-theme="oled"] .border-\[\#222a3d\],
+html[data-theme="oled"] .border-\[\#222b3d\],
+html[data-theme="oled"] .border-\[\#232938\],
+html[data-theme="oled"] .border-\[\#232a3b\],
+html[data-theme="oled"] .border-\[\#232b3d\],
+html[data-theme="oled"] .border-\[\#232b3f\] {
+  border-color: #1c1c24;
+}
+html[data-theme="oled"] .border-\[\#232a3b\]\/60 {
+  border-color: rgba(28, 28, 36, 0.6);
+}
+
+/* Control borders -> #282834 */
+html[data-theme="oled"] .border-\[\#252e42\],
+html[data-theme="oled"] .border-\[\#252f44\],
+html[data-theme="oled"] .border-\[\#262f44\],
+html[data-theme="oled"] .border-\[\#273146\],
+html[data-theme="oled"] .border-\[\#283247\],
+html[data-theme="oled"] .border-\[\#2a3348\],
+html[data-theme="oled"] .border-\[\#2b354c\],
+html[data-theme="oled"] .border-\[\#2d364a\],
+html[data-theme="oled"] .border-\[\#2e3a54\] {
+  border-color: #282834;
+}
+
+/* Dividers -> #1c1c24 */
+html[data-theme="oled"] .divide-\[\#191f2c\] > :not(:last-child),
+html[data-theme="oled"] .divide-\[\#1f2638\] > :not(:last-child) {
+  border-color: #1c1c24;
+}
+
+/* Primary text */
+html[data-theme="oled"] .text-\[\#f1f5f9\] {
+  color: #f8fafc;
+}
+
+/* ----------------------------------------------------------------------------
+   Light Mode (data-theme="light")
+   ---------------------------------------------------------------------------- */
+
+html[data-theme="light"],
+html[data-theme="light"] body {
+  background-color: #f4f6f9;
+  color-scheme: light;
+}
+
+html[data-theme="light"] {
+  --color-slate-100: #0f172a;
+  --color-slate-200: #1e293b;
+  --color-slate-300: #334155;
+  --color-slate-400: #475569;
+  --color-slate-500: #64748b;
+  --color-slate-600: #94a3b8;
+  --color-slate-700: #cbd5e1;
+  --color-slate-800: #e2e8f0;
+  --color-slate-900: #f1f5f9;
+  --color-slate-950: #f8fafc;
+  --color-gray-300: #374151;
+
+  --color-blue-200: #1d4ed8;
+  --color-blue-300: #1d4ed8;
+  --color-blue-400: #2563eb;
+  --color-blue-900: #dbeafe;
+  --color-blue-950: #eff6ff;
+
+  --color-emerald-200: #047857;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-950: #ecfdf5;
+
+  --color-amber-100: #92400e;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: #fffbeb;
+
+  --color-rose-200: #be123c;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-rose-900: #ffe4e6;
+  --color-rose-950: #fff1f2;
+
+  --color-red-200: #b91c1c;
+  --color-red-300: #b91c1c;
+  --color-red-400: #dc2626;
+  --color-red-900: #fee2e2;
+  --color-red-950: #fef2f2;
+
+  --color-purple-200: #6d28d9;
+  --color-purple-300: #7c3aed;
+  --color-purple-400: #7c3aed;
+  --color-purple-900: #ede9fe;
+  --color-purple-950: #f5f3ff;
+
+  --color-sky-200: #0369a1;
+  --color-sky-300: #0284c7;
+  --color-sky-400: #0284c7;
+
+  --color-yellow-400: #ca8a04;
+}
+
+/* Protect photo overlays in light mode */
+html[data-theme="light"] .text-stroke-thin {
+  --color-emerald-400: #34d399;
+  --color-slate-300: #cbd5e1;
+}
+html[data-theme="light"] [class*="bg-black/"] {
+  --color-slate-300: #e2e8f0;
+}
+
+/* Neutral button hover:text-white in light mode */
+html[data-theme="light"] .hover\:text-white:not([class*="bg-black"]):hover {
+  color: #0f172a;
+}
+
+/* Soften heavy black shadows in light mode */
+html[data-theme="light"] .shadow-black\/50 {
+  --tw-shadow-color: rgba(15, 23, 42, 0.14);
+}
+
+/* Deepest / canvas backgrounds -> #f4f6f9 */
+html[data-theme="light"] .bg-\[\#090b10\],
+html[data-theme="light"] .bg-\[\#0b0c10\],
+html[data-theme="light"] .bg-\[\#0b0e15\],
+html[data-theme="light"] .bg-\[\#0c0f17\],
+html[data-theme="light"] .bg-\[\#0d1017\],
+html[data-theme="light"] .bg-\[\#0f131b\],
+html[data-theme="light"] .bg-\[\#0f131c\] {
+  background-color: #f4f6f9;
+}
+
+/* Translucent backgrounds */
+html[data-theme="light"] .bg-\[\#0d1017\]\/40 {
+  background-color: rgba(241, 245, 249, 0.7);
+}
+html[data-theme="light"] .bg-\[\#0f1622\]\/80 {
+  background-color: rgba(255, 255, 255, 0.92);
+}
+html[data-theme="light"] .bg-\[\#11141b\]\/90 {
+  background-color: rgba(255, 255, 255, 0.92);
+}
+html[data-theme="light"] .bg-\[\#11141b\]\/95 {
+  background-color: rgba(255, 255, 255, 0.96);
+}
+html[data-theme="light"] .bg-\[\#181e2b\]\/95 {
+  background-color: rgba(241, 245, 249, 0.96);
+}
+
+/* Card / panel surfaces -> #ffffff */
+html[data-theme="light"] .bg-\[\#10141d\],
+html[data-theme="light"] .bg-\[\#10141e\],
+html[data-theme="light"] .bg-\[\#11141d\],
+html[data-theme="light"] .bg-\[\#121622\],
+html[data-theme="light"] .bg-\[\#131722\],
+html[data-theme="light"] .bg-\[\#141822\],
+html[data-theme="light"] .bg-\[\#141824\],
+html[data-theme="light"] .bg-\[\#151924\],
+html[data-theme="light"] .bg-\[\#161b26\],
+html[data-theme="light"] .bg-\[\#161b27\],
+html[data-theme="light"] .bg-\[\#161b2a\],
+html[data-theme="light"] .bg-\[\#171b26\] {
+  background-color: #ffffff;
+}
+
+/* Elevated control / input / button surfaces -> #f1f5f9 */
+html[data-theme="light"] .bg-\[\#181e2b\],
+html[data-theme="light"] .bg-\[\#1a202e\],
+html[data-theme="light"] .bg-\[\#1a2333\],
+html[data-theme="light"] .bg-\[\#1b2230\],
+html[data-theme="light"] .bg-\[\#1c2231\],
+html[data-theme="light"] .bg-\[\#1d2332\],
+html[data-theme="light"] .bg-\[\#1e2433\],
+html[data-theme="light"] .bg-\[\#1e2535\],
+html[data-theme="light"] .bg-\[\#1f2638\],
+html[data-theme="light"] .bg-\[\#232b3d\],
+html[data-theme="light"] .bg-\[\#2b354c\] {
+  background-color: #f1f5f9;
+}
+
+/* Focus / ring-offset */
+html[data-theme="light"] .focus\:bg-\[\#1b2230\]:focus {
+  background-color: #ffffff;
+}
+html[data-theme="light"] .focus-visible\:ring-offset-\[\#11141b\]:focus-visible {
+  --tw-ring-offset-color: #ffffff;
+}
+
+/* Hover surfaces -> #e2e8f0 */
+html[data-theme="light"] .hover\:bg-\[\#161b2a\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#181d2a\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#181e2b\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#1b2130\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#1c2233\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#232b3d\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#252d40\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#25324a\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#273045\]:hover,
+html[data-theme="light"] .hover\:bg-\[\#283247\]:hover {
+  background-color: #e2e8f0;
+}
+html[data-theme="light"] .hover\:bg-\[\#181e2b\]\/60:hover {
+  background-color: rgba(226, 232, 240, 0.7);
+}
+
+/* Subtle borders -> #e2e8f0 */
+html[data-theme="light"] .border-\[\#191f2c\],
+html[data-theme="light"] .border-\[\#1e2536\],
+html[data-theme="light"] .border-\[\#1f2430\],
+html[data-theme="light"] .border-\[\#1f2638\],
+html[data-theme="light"] .border-\[\#202738\],
+html[data-theme="light"] .border-\[\#22293b\],
+html[data-theme="light"] .border-\[\#222a3b\],
+html[data-theme="light"] .border-\[\#222a3d\],
+html[data-theme="light"] .border-\[\#222b3d\],
+html[data-theme="light"] .border-\[\#232938\],
+html[data-theme="light"] .border-\[\#232a3b\],
+html[data-theme="light"] .border-\[\#232b3d\],
+html[data-theme="light"] .border-\[\#232b3f\] {
+  border-color: #e2e8f0;
+}
+html[data-theme="light"] .border-\[\#232a3b\]\/60 {
+  border-color: rgba(226, 232, 240, 0.7);
+}
+
+/* Control borders -> #cbd5e1 */
+html[data-theme="light"] .border-\[\#252e42\],
+html[data-theme="light"] .border-\[\#252f44\],
+html[data-theme="light"] .border-\[\#262f44\],
+html[data-theme="light"] .border-\[\#273146\],
+html[data-theme="light"] .border-\[\#283247\],
+html[data-theme="light"] .border-\[\#2a3348\],
+html[data-theme="light"] .border-\[\#2b354c\],
+html[data-theme="light"] .border-\[\#2d364a\],
+html[data-theme="light"] .border-\[\#2e3a54\] {
+  border-color: #cbd5e1;
+}
+
+/* Dividers -> #e2e8f0 */
+html[data-theme="light"] .divide-\[\#191f2c\] > :not(:last-child),
+html[data-theme="light"] .divide-\[\#1f2638\] > :not(:last-child) {
+  border-color: #e2e8f0;
+}
+
+/* Primary text */
+html[data-theme="light"] .text-\[\#f1f5f9\] {
+  color: #0f172a;
+}

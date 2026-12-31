@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FuruIndex</title>
+    <meta name="description" content="Unified fashion aggregator pulling photos, prices, dates added, and direct links across Mercari Japan, Rakuten, 2nd Street, and Japanese consignment platforms." />
+    <meta property="og:title" content="FuruIndex" />
+    <meta property="og:description" content="Unified fashion aggregator pulling photos, prices, dates added, and direct links across Mercari Japan, Rakuten, 2nd Street, and Japanese consignment platforms." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <!-- §T169: the header lockup's four display faces (owner, 2026-12-23). ONE request for
+         all four, in the order the two pairings read them:
+           Pair A — 古i in Dela Gothic One 400, FuruIndex in Zilla Slab 700
+           Pair B — 古i in Hachi Maru Pop 400, FuruIndex in Young Serif 400
+         `display=swap` is required, not cosmetic: it is what makes a face that never arrives
+         render its fallback TEXT instead of nothing, so a blocked CDN costs the typeface and
+         not the logo. The two preconnects are the hosts that request will hit.
+         §T149 DELIBERATELY self-hosted the monogram instead of doing this, because "a logo
+         that needs the network to not look broken is a defect". §T169 reverses that for
+         these four faces on the owner's instruction and keeps the local 古 subset as the
+         offline backstop — see `src/utils/brandLockup.ts` and the §T169 card. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Hachi+Maru+Pop&family=Young+Serif&family=Zilla+Slab:wght@700&display=swap"
+    />
+    <!-- §T176: installability (tier 1 — no service worker, no offline cache).
+         The manifest is served by `python_app/app.py` with `application/manifest+json`
+         from /app/web, which is where Vite puts `public/`. Read §T176's card before
+         touching any of these four lines.
+         THE MEDIA TYPE IS CORRECT BECAUSE THE SPEC SAYS SO, NOT BECAUSE A BROWSER HERE
+         REJECTED ANY OTHER ONE — measured 2026-12-26 and recorded in the card: Chromium
+         159 and Firefox both accepted this manifest served as `text/plain`,
+         `text/html`, `image/png` and `application/octet-stream` (identical manifest
+         errors, identical icons, no warning). The wrong type is therefore NOT silent
+         breakage in the browsers available here; it is a spec deviation that other
+         clients are free to punish, and it costs one line to be correct. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <!-- iOS reads `apple-touch-icon` for the home-screen tile and ignores the
+         manifest's icons entirely; 180x180 is current iOS's size. It is a distinct
+         file from the 192 because iOS rounds the artwork itself and takes no
+         `purpose`. -->
+    <link rel="apple-touch-icon" sizes="180x180" href="/pwa/icon-180.png" />
+    <!-- §T176 THE THEME PROBLEM, decided here and argued in the card.
+         The app ships three themes (Light/Dark/OLED) and a manifest takes exactly ONE
+         `theme_color`, so the manifest carries the DARK value — the default — and that
+         is the colour of the splash screen and of the installed window's chrome until
+         this script runs.
+
+         This meta is what actually decides the address-bar colour, and it follows the
+         IN-APP theme, not the OS: the one line below reads the same `fi_theme` value the
+         theme script already reads, so a reader who picked OLED gets #000000 chrome even
+         on a light desktop. `prefers-color-scheme` media variants are DELIBERATELY not
+         used — they track the operating system, so they would contradict the toggle the
+         moment the two disagree, which is the opposite of what the owner asked for.
+         `src/utils/theme.ts`'s `applyTheme()` updates this same tag when the theme is
+         changed at runtime, so the two paths cannot drift. -->
+    <meta name="theme-color" content="#10131a" />
+    <script>
+      (function () {
+        var theme = "dark";
+        try {
+          var t = localStorage.getItem("fi_theme");
+          theme = (t === "light" || t === "oled") ? t : "dark";
+        } catch (e) {
+          theme = "dark";
+        }
+        document.documentElement.dataset.theme = theme;
+        // §T176: the address bar follows the app's own theme, not the OS's.
+        var chrome = { light: "#fefeff", dark: "#10131a", oled: "#000000" };
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", chrome[theme] || "#10131a");
+      })();
+    </script>
+    <!-- §T186 — THE BOOT SHELL: the owner, 2026-12-28, verbatim: "add the full title
+         under the icon when opening the pwa up? i.e. the short loading screen".
+         What the PLATFORMS actually paint, recorded here rather than assumed:
+           * Chrome/Android's splash is built from the manifest only: the 512 `icons` entry
+             with the app NAME (`manifest.name`, already `FuruIndex`) BELOW the icon, on
+             `background_color` (#0b0c10). There is no manifest field for a second title
+             line and `splash_screen` is non-standard, so none is added.
+           * iOS's launch screen ignores the manifest: it uses `apple-touch-icon`
+             (icon-180.png) and, if present, per-device `apple-touch-startup-image`s. None
+             is shipped here (they are optional and several).
+         So the deterministic title-under-the-icon on EVERY platform is this in-page shell:
+         static markup inside #root, painted from the inline rule below before the JS
+         bundle arrives, and REPLACED by React the moment createRoot(...).render() runs
+         (measured on React 19.3.0: after mount #root holds only the React tree).
+         The markup is the header lockup stacked — §T184's own numbers: the bare 古i mark
+         (Dela Gothic One 400, 29 px), the FuruIndex wordmark (Zilla Slab 700, 31.5 px) and
+         the 12.5 px gap — in the lockup's colours on the dark canvas, with the light and
+         OLED arms keyed on the same `data-theme` attribute the script above sets.
+         `position: fixed; inset: 0` is what makes it shift-free: the shell is OUT of flow,
+         so removing it when React mounts cannot move anything. `aria-hidden` keeps the app
+         name from being announced twice (the <h1>'s aria-label is FuruIndex).
+         It is hidden on every destination that is not the feed: `data-boot="off"` is set
+         by the script below for a URL whose `view` names another page, so a bookmarked
+         /?view=brands never flashes a splash. -->
+    <style>
+      #boot-shell {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12.5px;
+        background-color: #0b0c10;
+        color: #f1f5f9;
+      }
+      #boot-shell .boot-mark {
+        font-family: 'Dela Gothic One', 'FuruIndexMonogram', 'Noto Serif JP',
+          'Hiragino Mincho ProN', 'Yu Mincho', serif;
+        font-weight: 400;
+        font-size: 29px;
+        line-height: 1;
+        letter-spacing: -0.02em;
+      }
+      #boot-shell .boot-wordmark {
+        font-family: 'Zilla Slab', serif;
+        font-weight: 700;
+        font-size: 31.5px;
+        line-height: 1;
+      }
+      html[data-theme="oled"] #boot-shell { background-color: #000000; }
+      html[data-theme="light"] #boot-shell { background-color: #f4f6f9; color: #0f172a; }
+      html[data-boot="off"] #boot-shell { display: none; }
+    </style>
+    <script>
+      // §T186: the shell is the FEED's splash only. §T142 writes every other destination
+      // as `/?view=<name>`, so a URL that NAMES another view hides it before it paints —
+      // no element exists yet at this point, which is why the switch is the attribute.
+      (function () {
+        var named = "";
+        try {
+          named = new URLSearchParams(location.search || "").get("view") || "";
+        } catch (e) {
+          named = "";
+        }
+        var view = named.trim().toLowerCase();
+        if (view !== "" && view !== "feed") {
+          document.documentElement.dataset.boot = "off";
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root">
+      <div id="boot-shell" aria-hidden="true">
+        <span class="boot-mark">古i</span>
+        <span class="boot-wordmark">FuruIndex</span>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
